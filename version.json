@@ -1,5 +1,5 @@
 {
-  "version": "1.6",
+  "version": "1.5",
   "url": "https://github.com/typchow/sidenote/releases/latest",
-  "notes": "เพิ่มตาราง รูป และคิดเลข"
+  "notes": "canplace img/screenshow, add table, calculator"
 }
