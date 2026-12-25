@@ -1,0 +1,3871 @@
+"""
+Quick Notes v5.8.1 — Dark floating edge notepad (HiDPI + Pillow 4x Anti-Aliasing)
+
+Run:
+    python sidenote.py
+
+Required for images / crisp UI:
+    pip install pillow
+
+Optional on macOS / Linux for multi-monitor detection:
+    pip install screeninfo
+    
+"""
+import ast
+import base64
+import json
+import math
+import operator
+import os
+import re
+import shutil
+import sys
+import time
+import traceback
+import uuid
+import tkinter as tk
+from tkinter import colorchooser, filedialog, font as tkfont, ttk
+
+try:
+    from PIL import Image, ImageDraw, ImageTk
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+try:
+    from PIL import ImageGrab
+except Exception:
+    ImageGrab = None
+
+APP_VERSION = "v5.8.1"
+APP_ID = "Sidenote.QuickNotes"
+APP_ICON = "sidenotepig.ico"
+
+SAVE_FILE = os.path.expanduser("~/.quick_notes.json")
+BACKUP_FILE = SAVE_FILE + ".bak"
+IMG_DIR = os.path.join(os.path.expanduser("~"), ".quick_notes_images")
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+FONT = "Segoe UI" if IS_WIN else ("Helvetica Neue" if IS_MAC else "DejaVu Sans")
+
+
+def resource_path(name):
+    """Find bundled files both as .py and inside a PyInstaller .exe."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def set_app_user_model_id():
+    """Make Windows treat this as a standalone app (correct taskbar icon / pinning)."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
+
+
+def _win_long_ptr_type():
+    import ctypes
+    return ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+
+
+def _win_get_parent(user32, wid):
+    import ctypes
+    from ctypes import wintypes
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    return user32.GetParent(wid) or wid
+
+
+def _win_get_foreground():
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        return user32.GetForegroundWindow() or None
+    except Exception:
+        return None
+
+
+def _win_set_foreground(hwnd):
+    if not IS_WIN or not hwnd:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+            return False
+        return bool(user32.SetForegroundWindow(hwnd))
+    except Exception:
+        return False
+
+
+def enable_dpi_awareness():
+    """Enable Per-Monitor HiDPI awareness on Windows BEFORE creating tk.Tk()."""
+    if not IS_WIN:
+        return 1.0
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    try:
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if not user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            raise OSError("SetProcessDpiAwarenessContext returned False")
+    except Exception:
+        try:
+            shcore = ctypes.windll.shcore
+            shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+            shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+            hr = shcore.SetProcessDpiAwareness(2)
+            if hr != 0:
+                raise OSError(f"SetProcessDpiAwareness returned HRESULT {hr}")
+        except Exception:
+            try:
+                user32.SetProcessDPIAware.argtypes = []
+                user32.SetProcessDPIAware.restype = wintypes.BOOL
+                user32.SetProcessDPIAware()
+            except Exception:
+                pass
+    try:
+        gdi32 = ctypes.windll.gdi32
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+        gdi32.GetDeviceCaps.restype = ctypes.c_int
+        hdc = user32.GetDC(None)
+        if hdc:
+            try:
+                dpi = gdi32.GetDeviceCaps(hdc, 88)
+                if dpi > 0:
+                    return max(1.0, round(dpi / 96.0, 2))
+            finally:
+                user32.ReleaseDC(None, hdc)
+    except Exception:
+        pass
+    return 1.0
+
+
+def set_win_dark_titlebar(win):
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        win.update_idletasks()
+        hwnd = _win_get_parent(user32, win.winfo_id())
+        if not hwnd:
+            return
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
+            ) == 0:
+                break
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------- constants
+BASE_PW, BASE_H = 320, 470
+BASE_TABW, BASE_TAB_H = 18, 30
+BASE_GAP = 8
+BASE_RADIUS = 18
+TAB_Y0 = 170
+POLL_MS = 50
+MIN_SCALE, MAX_SCALE = 0.8, 2.0
+MIN_TAB, MAX_TAB = 0.5, 2.0
+DEFAULT_TAB_SCALE = 1.17
+ZOOM_GRACE_SEC = 0.55
+
+# Windows Virtual-Key codes (layout-independent EN/TH support)
+VK_N = 0x4E
+VK_T = 0x54
+VK_L = 0x4C
+VK_V = 0x56
+VK_OEM_PLUS = 0xBB
+VK_OEM_MINUS = 0xBD
+VK_0 = 0x30
+VK_ADD = 0x6B
+VK_SUBTRACT = 0x6D
+VK_NUMPAD0 = 0x60
+
+PANEL, BORDER = "#1d1c24", "#2e2c38"
+MENU_BG = "#23222c"
+CHIP, CHIP_HOVER = "#2a2933", "#383642"
+FG, MUTED, GOLD, RED = "#e9e7f1", "#7f7c8c", "#f5c242", "#e5484d"
+TOAST_BG = "#292734"
+PIN_ACTIVE_BG = "#3a3320"
+CLOSE_HOVER_BG = "#3a1e22"
+CALC_FG = "#8bd5a0"
+DIVIDER_COLOR = "#4a4758"
+COLORS = ["#f5c242", "#3b5bdb", "#2f9e6b", "#e8590c", "#ae3ec9", "#15aabf"]
+PALETTE = ["#f5c242", "#e8590c", "#e5484d", "#ae3ec9", "#3b5bdb", "#15aabf", "#2f9e6b", "#8d99ae"]
+KEY = "#010203"
+KEY_RGB = (1, 2, 3)
+
+TOKEN_RE = re.compile(r"\[\[(hr|img:[A-Za-z0-9_.\-]+|table:[A-Za-z0-9_\-=]+)\]\]")
+CALC_RESULT_RE = re.compile(r"[0-9)]\s*=\s(-?\d[\d,]*(?:\.\d+)?)(?=\s|$)")
+_LANCZOS = getattr(getattr(Image, "Resampling", Image), "LANCZOS", None) if HAS_PIL else None
+
+DPI_SCALE = 1.0
+PW, H = BASE_PW, BASE_H
+TABW, GAP, TAB_H = 21, BASE_GAP, 35
+RADIUS = BASE_RADIUS
+WIN_W = PW + GAP + TABW
+
+
+def set_size(scale, tab_scale=DEFAULT_TAB_SCALE, dpi_scale=None):
+    global PW, H, WIN_W, TABW, TAB_H, GAP, RADIUS, DPI_SCALE
+    if dpi_scale is not None:
+        DPI_SCALE = dpi_scale
+    eff = scale * DPI_SCALE
+    tab_eff = tab_scale * DPI_SCALE
+    PW = int(round(BASE_PW * eff))
+    H = int(round(BASE_H * eff))
+    GAP = max(4, int(round(BASE_GAP * eff)))
+    RADIUS = max(8, int(round(BASE_RADIUS * eff)))
+    TABW = max(10, int(round(BASE_TABW * tab_eff)))
+    TAB_H = max(15, int(round(BASE_TAB_H * tab_eff)))
+    WIN_W = PW + GAP + TABW
+
+
+def plus_metrics(tab_w, tab_scale, dpi_scale):
+    pad = max(1, int(round(1.0 * dpi_scale * max(0.75, min(1.5, tab_scale)))))
+    btn_size = max(8, tab_w - 2 * pad)
+    sq_r = max(2, int(round(5.0 * btn_size / 19.0)))
+    lw = max(2, int(round(3.0 * btn_size / 19.0)))
+    margin = 4.5 * (btn_size / 19.0)
+    arm = max(1.5, (btn_size - lw) / 2.0 - margin)
+    return pad, btn_size, sq_r, lw, arm
+
+
+# ----------------------------------------------------------------- color / math
+_HEX_CHARS = set("0123456789abcdefABCDEF")
+
+
+def is_finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def normalize_hex(c, fallback=None):
+    if not isinstance(c, str):
+        return fallback
+    s = c.strip()
+    if s.startswith("#"):
+        s = s[1:]
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6 or any(ch not in _HEX_CHARS for ch in s):
+        return fallback
+    return "#" + s.lower()
+
+
+def hex_to_rgba(c, alpha=255):
+    norm = normalize_hex(c, "#000000")
+    a = max(0, min(255, int(round(alpha)))) if is_finite_num(alpha) else 255
+    return (int(norm[1:3], 16), int(norm[3:5], 16), int(norm[5:7], 16), a)
+
+
+def safe_hex(c, fallback=None):
+    if fallback is None:
+        fallback = COLORS[0]
+    norm = normalize_hex(c, fallback)
+    if norm is None:
+        return None
+    if IS_WIN and norm.lower() == KEY.lower():
+        return "#010204"
+    return norm
+
+
+def blend(c1, c2, t):
+    h1 = normalize_hex(c1, PANEL)
+    h2 = normalize_hex(c2, PANEL)
+    t = max(0.0, min(1.0, float(t))) if is_finite_num(t) else 0.0
+    a = [int(h1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(h2[i:i + 2], 16) for i in (1, 3, 5)]
+    rgb = [max(0, min(255, int(round(a[i] + (b[i] - a[i]) * t)))) for i in range(3)]
+    return "#%02x%02x%02x" % tuple(rgb)
+
+
+def round_rect(cv, x1, y1, x2, y2, r, **kw):
+    r = max(0, min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    pts = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+def list_monitors(sw, sh):
+    mons = []
+    try:
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            proc = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                ctypes.POINTER(wintypes.RECT), wintypes.LPARAM,
+            )
+            user32.EnumDisplayMonitors.argtypes = [
+                wintypes.HDC, ctypes.POINTER(wintypes.RECT), proc, wintypes.LPARAM,
+            ]
+            user32.EnumDisplayMonitors.restype = wintypes.BOOL
+
+            def cb(hm, hdc, rc, lp):
+                if rc:
+                    r = rc.contents
+                    if r.right > r.left and r.bottom > r.top:
+                        mons.append((int(r.left), int(r.top),
+                                     int(r.right - r.left), int(r.bottom - r.top)))
+                return 1
+
+            cb_ref = proc(cb)
+            user32.EnumDisplayMonitors(None, None, cb_ref, 0)
+        else:
+            from screeninfo import get_monitors
+            mons = [(int(m.x), int(m.y), int(m.width), int(m.height))
+                    for m in get_monitors() if m.width > 0 and m.height > 0]
+    except Exception:
+        mons = []
+    if not mons:
+        mons = [(0, 0, sw, sh)]
+    mons.sort(key=lambda m: (m[0], m[1]) != (0, 0))
+    return mons
+
+
+# ----------------------------------------------------------------- calculator (safe, no eval)
+_BIN_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Pow: operator.pow,
+}
+_EXPR_TAIL = re.compile(r"[0-9\s.,+\-*/×÷^()]+$")
+
+
+def _safe_eval(node):
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        v = _safe_eval(node.operand)
+        return -v if isinstance(node.op, ast.USub) else v
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        left, right = _safe_eval(node.left), _safe_eval(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise ValueError("power too large")
+        return _BIN_OPS[type(node.op)](left, right)
+    raise ValueError("unsupported")
+
+
+def _fmt_num(v, commas):
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            return None
+        v = round(v, 10)
+        if v.is_integer():
+            v = int(v)
+    return f"{v:,}" if commas else str(v)
+
+
+def calc_tail(s):
+    """Text before '=' -> result string (None if not an expression)."""
+    m = _EXPR_TAIL.search(s)
+    if not m:
+        return None
+    raw = m.group(0)
+    for i in range(len(raw)):
+        part = raw[i:].strip()
+        if not part or not re.search(r"\d", part):
+            continue
+        expr = (part.replace(",", "").replace("×", "*")
+                    .replace("÷", "/").replace("^", "**"))
+        try:
+            tree = ast.parse(expr, mode="eval")
+            if not any(isinstance(n, ast.BinOp) for n in ast.walk(tree)):
+                return None
+            return _fmt_num(_safe_eval(tree.body), "," in part)
+        except (SyntaxError, ValueError, ZeroDivisionError, OverflowError, TypeError):
+            continue
+    return None
+
+
+def make_note(title, color):
+    return {
+        "title": title,
+        "text": "",
+        "color": safe_hex(color, COLORS[0]),
+        "archived": False,
+        "reminders": [],
+    }
+
+
+def sanitize_note(raw, idx=0):
+    if not isinstance(raw, dict):
+        return None
+    title = raw.get("title")
+    if not isinstance(title, str):
+        title = "Note" if title is None else str(title)
+    text = raw.get("text")
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    color = safe_hex(raw.get("color"), COLORS[idx % len(COLORS)])
+    archived = raw.get("archived")
+    archived = archived if isinstance(archived, bool) else False
+    raw_rem = raw.get("reminders")
+    reminders = []
+    if isinstance(raw_rem, list):
+        for t in raw_rem:
+            if is_finite_num(t) and t > 0:
+                reminders.append(float(t))
+    return {
+        "title": title,
+        "text": text,
+        "color": color,
+        "archived": archived,
+        "reminders": reminders,
+    }
+
+
+def sanitize_data(data):
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    side = data.get("side")
+    out["side"] = side if side in ("left", "right") else "left"
+    pinned = data.get("pinned")
+    out["pinned"] = pinned if isinstance(pinned, bool) else False
+    wrap = data.get("wrap")
+    out["wrap"] = wrap if isinstance(wrap, bool) else True
+
+    raw_mon = data.get("mon")
+    if (isinstance(raw_mon, (list, tuple)) and len(raw_mon) == 4
+            and all(is_finite_num(v) for v in raw_mon)
+            and raw_mon[2] > 0 and raw_mon[3] > 0):
+        out["mon"] = tuple(int(round(v)) for v in raw_mon)
+    else:
+        out["mon"] = ()
+
+    raw_y = data.get("y")
+    out["y"] = int(round(raw_y)) if is_finite_num(raw_y) else None
+
+    raw_scale = data.get("scale")
+    if is_finite_num(raw_scale):
+        out["scale"] = max(MIN_SCALE, min(MAX_SCALE, float(raw_scale)))
+    else:
+        out["scale"] = 1.0
+
+    raw_tab = data.get("tab_scale")
+    if is_finite_num(raw_tab):
+        out["tab_scale"] = round(max(MIN_TAB, min(MAX_TAB, float(raw_tab))), 2)
+    else:
+        out["tab_scale"] = DEFAULT_TAB_SCALE
+
+    raw_op = data.get("opacity")
+    if is_finite_num(raw_op):
+        out["opacity"] = round(max(0.2, min(1.0, float(raw_op))), 2)
+    else:
+        out["opacity"] = 0.97
+
+    raw_fs = data.get("font_size")
+    if is_finite_num(raw_fs):
+        out["font_size"] = max(8, min(72, int(round(raw_fs))))
+    else:
+        out["font_size"] = 12
+
+    notes = []
+    raw_notes = data.get("notes")
+    if isinstance(raw_notes, list):
+        for idx, item in enumerate(raw_notes):
+            sn = sanitize_note(item, idx)
+            if sn is not None:
+                notes.append(sn)
+    out["notes"] = notes
+    return out
+
+
+# ----------------------------------------------------------------- Pillow 4x AA renderer
+class AAImageCache:
+    """Supersampled (4x) anti-aliased shape and icon renderer backed by Pillow."""
+
+    def __init__(self, ss=4):
+        self.ss = ss
+        self._cache = {}
+
+    def clear(self):
+        self._cache.clear()
+
+    def _finalize(self, rgb_img, mask_l=None, outer_key=None):
+        if outer_key is not None and mask_l is not None:
+            rgb_data = rgb_img.convert("RGB")
+            key_rgb = hex_to_rgba(outer_key)[:3]
+            out = Image.new("RGB", rgb_data.size, key_rgb)
+            bin_mask = mask_l.point(lambda a: 255 if a >= 110 else 0, mode="L")
+            out.paste(rgb_data, (0, 0), bin_mask)
+            return ImageTk.PhotoImage(out)
+        return ImageTk.PhotoImage(rgb_img)
+
+    def _draw_rr_rgba(self, w, h, r, fill, outline=None, outline_w=1, outer_bg=None,
+                      is_win_key=False, overlay_fn=None):
+        ss = self.ss
+        W, H_ = max(1, int(w)) * ss, max(1, int(h)) * ss
+        R = max(0, min(r * ss, W / 2.0, H_ / 2.0))
+        ow = max(0, int(round(outline_w * ss))) if (outline and outline_w > 0) else 0
+        fill_c = hex_to_rgba(safe_hex(fill)) if fill else (0, 0, 0, 0)
+        out_c = hex_to_rgba(safe_hex(outline)) if ow > 0 else fill_c
+
+        if is_win_key:
+            mask = Image.new("L", (W, H_), 0)
+            md = ImageDraw.Draw(mask)
+            md.rounded_rectangle([0, 0, W - 1, H_ - 1], radius=R, fill=255)
+            rgb = Image.new("RGBA", (W, H_), out_c)
+            rd = ImageDraw.Draw(rgb)
+            if ow > 0:
+                inner_r = max(0, R - ow)
+                rd.rounded_rectangle([ow, ow, W - 1 - ow, H_ - 1 - ow], radius=inner_r, fill=fill_c)
+            else:
+                rd.rounded_rectangle([0, 0, W - 1, H_ - 1], radius=R, fill=fill_c)
+            if overlay_fn is not None:
+                overlay_fn(rd, W, H_, ss)
+            small_rgb = rgb.resize((max(1, int(w)), max(1, int(h))), Image.BOX)
+            small_mask = mask.resize((max(1, int(w)), max(1, int(h))), Image.BOX)
+            return small_rgb, small_mask
+
+        bg_c = hex_to_rgba(safe_hex(outer_bg)) if outer_bg else (0, 0, 0, 0)
+        img = Image.new("RGBA", (W, H_), bg_c)
+        d = ImageDraw.Draw(img)
+        if ow > 0:
+            d.rounded_rectangle([0, 0, W - 1, H_ - 1], radius=R, fill=out_c)
+            inner_r = max(0, R - ow)
+            d.rounded_rectangle([ow, ow, W - 1 - ow, H_ - 1 - ow], radius=inner_r, fill=fill_c)
+        else:
+            d.rounded_rectangle([0, 0, W - 1, H_ - 1], radius=R, fill=fill_c)
+        if overlay_fn is not None:
+            overlay_fn(d, W, H_, ss)
+        small = img.resize((max(1, int(w)), max(1, int(h))), Image.BOX)
+        return small, None
+
+    def rounded_rect(self, w, h, r, fill, outline=None, outline_w=1, outer_bg=PANEL, is_win_key=False):
+        key = ("rr", int(w), int(h), round(r, 2), fill, outline, round(outline_w, 2), outer_bg, is_win_key)
+        if key not in self._cache:
+            rgb, mask = self._draw_rr_rgba(w, h, r, fill, outline, outline_w, outer_bg, is_win_key)
+            self._cache[key] = self._finalize(rgb, mask, KEY if is_win_key else None)
+        return self._cache[key]
+
+    def plus_button(self, size, r, bg, outline, outline_w, fg, lw, arm, outer_bg=None, is_win_key=False):
+        key = ("plusbtn", int(size), round(r, 2), bg, outline, round(outline_w, 2),
+               fg, round(lw, 2), round(arm, 2), outer_bg, is_win_key)
+        if key not in self._cache:
+            fg_c = hex_to_rgba(safe_hex(fg))
+
+            def draw_plus(d, W, H_, ss):
+                total_len = max(2, int(round((2.0 * arm + lw) * ss)))
+                thick = max(2, int(round(lw * ss)))
+                if (W - total_len) % 2 != 0:
+                    total_len += 1
+                if (H_ - thick) % 2 != 0:
+                    thick += 1
+                rad_bar = thick // 2
+                hx0 = (W - total_len) // 2
+                hx1 = hx0 + total_len - 1
+                hy0 = (H_ - thick) // 2
+                hy1 = hy0 + thick - 1
+                d.rounded_rectangle([hx0, hy0, hx1, hy1], radius=rad_bar, fill=fg_c)
+                vx0 = (W - thick) // 2
+                vx1 = vx0 + thick - 1
+                vy0 = (H_ - total_len) // 2
+                vy1 = vy0 + total_len - 1
+                d.rounded_rectangle([vx0, vy0, vx1, vy1], radius=rad_bar, fill=fg_c)
+
+            rgb, mask = self._draw_rr_rgba(
+                size, size, r, bg, outline, outline_w, outer_bg, is_win_key, overlay_fn=draw_plus
+            )
+            self._cache[key] = self._finalize(rgb, mask, KEY if is_win_key else None)
+        return self._cache[key]
+
+    def circle(self, box_size, diam, fill, bg, outline=None, outline_w=1.5):
+        key = ("circ", int(box_size), round(diam, 2), fill, bg, outline, round(outline_w, 2))
+        if key not in self._cache:
+            ss = self.ss
+            S = max(1, int(box_size)) * ss
+            img = Image.new("RGBA", (S, S), hex_to_rgba(safe_hex(bg)))
+            d = ImageDraw.Draw(img)
+            d_px = max(2, int(round(diam * ss)))
+            if (S - d_px) % 2 != 0:
+                d_px -= 1
+            x0 = (S - d_px) // 2
+            x1 = x0 + d_px - 1
+            if outline and outline_w > 0:
+                ow = max(1, int(round(outline_w * ss)))
+                d.ellipse([x0, x0, x1, x1], fill=hex_to_rgba(safe_hex(outline)))
+                d.ellipse([x0 + ow, x0 + ow, x1 - ow, x1 - ow], fill=hex_to_rgba(safe_hex(fill)))
+            else:
+                d.ellipse([x0, x0, x1, x1], fill=hex_to_rgba(safe_hex(fill)))
+            small = img.resize((max(1, int(box_size)), max(1, int(box_size))), Image.BOX)
+            self._cache[key] = ImageTk.PhotoImage(small)
+        return self._cache[key]
+
+    def icon(self, name, size, fg, bg, filled=False):
+        key = ("ico", name, int(size), fg, bg, filled)
+        if key not in self._cache:
+            ss = self.ss
+            S = max(4, int(size)) * ss
+            img = Image.new("RGBA", (S, S), hex_to_rgba(safe_hex(bg)))
+            d = ImageDraw.Draw(img)
+            c = hex_to_rgba(safe_hex(fg))
+            sw = max(2, int(round(S * 0.11)))
+
+            def p(fx, fy):
+                return (fx * S, fy * S)
+
+            def seg(x1, y1, x2, y2, w=sw, col=c):
+                d.line([p(x1, y1), p(x2, y2)], fill=col, width=w)
+                hr = w / 2.0
+                for xx, yy in (p(x1, y1), p(x2, y2)):
+                    d.ellipse([xx - hr, yy - hr, xx + hr, yy + hr], fill=col)
+
+            if name == "close":
+                seg(0.24, 0.24, 0.76, 0.76)
+                seg(0.76, 0.24, 0.24, 0.76)
+            elif name == "gear":
+                cx, cy = S / 2.0, S / 2.0
+                for i in range(8):
+                    ang = i * math.pi / 4.0
+                    tx = 0.5 + math.cos(ang) * 0.36
+                    ty = 0.5 + math.sin(ang) * 0.36
+                    bx = 0.5 + math.cos(ang) * 0.20
+                    by = 0.5 + math.sin(ang) * 0.20
+                    seg(bx, by, tx, ty, w=int(sw * 1.15))
+                orad = S * 0.28
+                irad = S * 0.13
+                d.ellipse([cx - orad, cy - orad, cx + orad, cy + orad], fill=c)
+                d.ellipse([cx - irad, cy - irad, cx + irad, cy + irad], fill=hex_to_rgba(safe_hex(bg)))
+            elif name == "pin":
+                d.polygon([p(0.56, 0.16), p(0.84, 0.44), p(0.68, 0.52),
+                           p(0.48, 0.32)], fill=c if filled else None, outline=c)
+                seg(0.56, 0.16, 0.84, 0.44)
+                seg(0.56, 0.16, 0.48, 0.32)
+                seg(0.84, 0.44, 0.68, 0.52)
+                seg(0.35, 0.45, 0.55, 0.65)
+                seg(0.48, 0.32, 0.35, 0.45)
+                seg(0.68, 0.52, 0.55, 0.65)
+                seg(0.45, 0.55, 0.20, 0.80)
+            elif name == "task":
+                d.rounded_rectangle([p(0.14, 0.14), p(0.86, 0.86)],
+                                    radius=max(1, int(S * 0.16)), outline=c, width=max(1, int(sw * 0.9)))
+                seg(0.31, 0.52, 0.45, 0.66, w=max(2, int(sw * 0.9)))
+                seg(0.45, 0.66, 0.70, 0.36, w=max(2, int(sw * 0.9)))
+            elif name == "copy":
+                d.rounded_rectangle([p(0.34, 0.14), p(0.86, 0.66)],
+                                    radius=max(1, int(S * 0.11)), outline=c, width=max(1, int(sw * 0.9)))
+                bg_c = hex_to_rgba(safe_hex(bg))
+                d.rounded_rectangle([p(0.14, 0.34), p(0.66, 0.86)],
+                                    radius=max(1, int(S * 0.11)), fill=bg_c, outline=c, width=max(1, int(sw * 0.9)))
+            elif name == "remind":
+                d.arc([p(0.24, 0.16), p(0.76, 0.68)], start=180, end=360, fill=c, width=sw)
+                seg(0.24, 0.42, 0.18, 0.70)
+                seg(0.76, 0.42, 0.82, 0.70)
+                seg(0.14, 0.70, 0.86, 0.70)
+                d.ellipse([p(0.42, 0.74), p(0.58, 0.90)], fill=c)
+            elif name == "archive":
+                d.rounded_rectangle([p(0.12, 0.18), p(0.88, 0.37)],
+                                    radius=max(1, int(S * 0.04)), outline=c, width=max(1, int(sw * 0.9)))
+                d.rounded_rectangle([p(0.18, 0.36), p(0.82, 0.84)],
+                                    radius=max(1, int(S * 0.06)), outline=c, width=max(1, int(sw * 0.9)))
+                seg(0.40, 0.58, 0.60, 0.58, w=max(2, int(sw * 0.9)))
+            elif name == "trash":
+                seg(0.16, 0.28, 0.84, 0.28)
+                seg(0.37, 0.15, 0.63, 0.15, w=max(2, int(sw * 0.9)))
+                seg(0.37, 0.15, 0.37, 0.28, w=max(2, int(sw * 0.85)))
+                seg(0.63, 0.15, 0.63, 0.28, w=max(2, int(sw * 0.85)))
+                seg(0.25, 0.28, 0.29, 0.84)
+                seg(0.75, 0.28, 0.71, 0.84)
+                seg(0.29, 0.84, 0.71, 0.84)
+                seg(0.43, 0.42, 0.43, 0.70, w=max(2, int(sw * 0.75)))
+                seg(0.57, 0.42, 0.57, 0.70, w=max(2, int(sw * 0.75)))
+            elif name == "check":
+                seg(0.20, 0.54, 0.42, 0.76, w=int(sw * 1.15))
+                seg(0.42, 0.76, 0.82, 0.28, w=int(sw * 1.15))
+            elif name == "plus":
+                seg(0.22, 0.50, 0.78, 0.50, w=int(sw * 1.1))
+                seg(0.50, 0.22, 0.50, 0.78, w=int(sw * 1.1))
+            elif name == "table":
+                lw_ = max(1, int(sw * 0.85))
+                d.rounded_rectangle([p(0.12, 0.18), p(0.88, 0.82)],
+                                    radius=max(1, int(S * 0.08)), outline=c, width=lw_)
+                d.rectangle([p(0.12, 0.18), p(0.88, 0.40)], fill=c)
+                d.line([p(0.12, 0.61), p(0.88, 0.61)], fill=c, width=lw_)
+                d.line([p(0.50, 0.40), p(0.50, 0.82)], fill=c, width=lw_)
+            elif name == "divider":
+                thin = max(2, int(sw * 0.7))
+                seg(0.26, 0.24, 0.74, 0.24, w=thin)
+                seg(0.10, 0.50, 0.90, 0.50, w=int(sw * 1.1))
+                seg(0.26, 0.76, 0.74, 0.76, w=thin)
+            elif name == "image":
+                lw_ = max(1, int(sw * 0.85))
+                d.rounded_rectangle([p(0.12, 0.18), p(0.88, 0.82)],
+                                    radius=max(1, int(S * 0.10)), outline=c, width=lw_)
+                d.polygon([p(0.22, 0.74), p(0.42, 0.46), p(0.55, 0.62),
+                           p(0.65, 0.52), p(0.80, 0.74)], fill=c)
+                d.ellipse([p(0.60, 0.28), p(0.74, 0.42)], fill=c)
+
+            small = img.resize((max(4, int(size)), max(4, int(size))), Image.BOX)
+            self._cache[key] = ImageTk.PhotoImage(small)
+        return self._cache[key]
+
+
+FALLBACK_GLYPHS = {
+    "close": "✕", "gear": "⚙", "pin": "📌", "task": "☑", "copy": "⧉",
+    "remind": "🔔", "archive": "▣", "trash": "🗑", "check": "✓", "plus": "＋",
+    "table": "▦", "divider": "―", "image": "▨",
+}
+
+
+# ----------------------------------------------------------------- custom dark popup menu
+def compute_popup_rect(x, y, w, h, mon, pad=4, overlap=4, parent_rect=None, prefer_left=False):
+    mx, my, mw, mh = mon
+    flipped_left = False
+    if parent_rect is None:
+        px = max(mx + pad, min(x, mx + mw - w - pad))
+    else:
+        par_x, _par_y, par_w, _par_h = parent_rect
+        rx = par_x + par_w - overlap
+        lx = par_x - w + overlap
+        fits_right = (rx + w) <= (mx + mw - pad)
+        fits_left = lx >= (mx + pad)
+        if prefer_left:
+            if fits_left:
+                px, flipped_left = lx, True
+            elif fits_right:
+                px, flipped_left = rx, False
+            else:
+                space_left = par_x - (mx + pad)
+                space_right = (mx + mw - pad) - (par_x + par_w)
+                if space_left >= space_right:
+                    px, flipped_left = lx, True
+                else:
+                    px, flipped_left = rx, False
+        else:
+            if fits_right:
+                px, flipped_left = rx, False
+            elif fits_left:
+                px, flipped_left = lx, True
+            else:
+                space_left = par_x - (mx + pad)
+                space_right = (mx + mw - pad) - (par_x + par_w)
+                if space_left > space_right:
+                    px, flipped_left = lx, True
+                else:
+                    px, flipped_left = rx, False
+        px = max(mx + pad, min(px, mx + mw - w - pad))
+    py = max(my + pad, min(y, my + mh - h - pad))
+    return int(round(px)), int(round(py)), int(w), int(h), flipped_left
+
+
+class DarkPopupMenu:
+    """Rounded dark popup menu replacing the light native tk.Menu."""
+
+    def __init__(self, app, items, parent_menu=None, tag=None, open_serial=None):
+        self.app = app
+        self.items = items
+        self.parent_menu = parent_menu
+        self.tag = tag
+        self._open_serial = open_serial
+        self.child = None
+        self.top = None
+        self._closed = False
+        self._rows = []
+        self._poll_job = None
+        self._rect = (0, 0, 0, 0)
+        self._mon = None
+        self._flipped_left = False
+        self._opened_at = 0.0
+        self._pushed_busy = False
+
+    def show(self, x, y, mon=None, prefer_left=False, align_right_x=None):
+        app = self.app
+        if self._closed or not app._alive():
+            return
+        try:
+            self._show_impl(x, y, mon=mon, prefer_left=prefer_left, align_right_x=align_right_x)
+        except Exception as exc:
+            traceback.print_exc()
+            self.close()
+            try:
+                app.show_toast(f"Menu error: {type(exc).__name__}")
+            except Exception:
+                pass
+
+    def _show_impl(self, x, y, mon=None, prefer_left=False, align_right_x=None):
+        app = self.app
+        top = self.top = tk.Toplevel(app.root)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        if IS_WIN:
+            top.configure(bg=KEY)
+            top.attributes("-transparentcolor", KEY)
+        elif IS_MAC:
+            top.attributes("-transparent", True)
+            top.configure(bg="systemTransparent")
+        else:
+            top.configure(bg=MENU_BG)
+
+        f = app.px_font(10)
+        fm = tkfont.Font(font=f)
+        pad_x = app.s(12)
+        pad_y = app.s(6)
+        row_h = app.s(28)
+        sep_h = app.s(9)
+        rad = app.s(10)
+        edge_pad = max(4, app.s(4))
+        overlap = app.s(4)
+
+        max_lbl = max((fm.measure(it.get("label", "")) for it in self.items if not it.get("sep")), default=80)
+        max_right = max((fm.measure(it.get("right", "")) for it in self.items if not it.get("sep")), default=0)
+        w = max(app.s(160), max_lbl + max_right + pad_x * 2 + app.s(24))
+        h = pad_y * 2 + sum(sep_h if it.get("sep") else row_h for it in self.items)
+
+        if align_right_x is not None:
+            x = align_right_x - w
+
+        if mon is None:
+            mon = app.monitor_at(x, y)
+        self._mon = mon
+        parent_rect = self.parent_menu._rect if self.parent_menu is not None else None
+        x, y, w, h, self._flipped_left = compute_popup_rect(
+            x, y, w, h, mon, pad=edge_pad, overlap=overlap,
+            parent_rect=parent_rect, prefer_left=prefer_left,
+        )
+        self._rect = (x, y, w, h)
+        top.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+
+        bgc = KEY if IS_WIN else ("systemTransparent" if IS_MAC else MENU_BG)
+        cv = tk.Canvas(top, width=w, height=h, bg=bgc, highlightthickness=0, bd=0)
+        cv.pack()
+        if HAS_PIL:
+            img = app.aa.rounded_rect(w, h, rad, MENU_BG, BORDER, app.s(1),
+                                      outer_bg=None if IS_MAC else MENU_BG, is_win_key=IS_WIN)
+            cv.create_image(0, 0, anchor="nw", image=img)
+            cv._bg_ref = img
+        else:
+            round_rect(cv, 1, 1, w - 1, h - 1, rad, fill=MENU_BG, outline=BORDER, width=1)
+
+        row_regions = []
+        cv._refs = []
+        cy = pad_y
+        for it in self.items:
+            if it.get("sep"):
+                sy = cy + sep_h // 2
+                cv.create_line(app.s(10), sy, w - app.s(10), sy, fill=BORDER, width=1)
+                cy += sep_h
+                continue
+
+            disabled = it.get("disabled", False)
+            has_sub = "submenu" in it
+            hl = None
+            if not disabled:
+                if HAS_PIL:
+                    himg = app.aa.rounded_rect(w - app.s(8), row_h - app.s(2), app.s(6),
+                                               CHIP_HOVER, None, 0, outer_bg=MENU_BG, is_win_key=False)
+                    hl = cv.create_image(app.s(4), cy + app.s(1), anchor="nw", image=himg, state="hidden")
+                    cv._refs.append(himg)
+                else:
+                    hl = round_rect(cv, app.s(4), cy + app.s(1), w - app.s(4), cy + row_h - app.s(1),
+                                    app.s(6), fill=CHIP_HOVER, outline="", state="hidden")
+
+            fg_col = MUTED if disabled else FG
+            ty = cy + row_h // 2
+            cv.create_text(pad_x, ty, anchor="w", text=it["label"], fill=fg_col, font=f)
+            rtxt = "›" if has_sub else it.get("right", "")
+            if rtxt:
+                rcol = FG if (it.get("checked") and not disabled) else MUTED
+                cv.create_text(w - pad_x, ty, anchor="e", text=rtxt, fill=rcol, font=f)
+            row_regions.append((cy, cy + row_h, it, hl, disabled))
+            cy += row_h
+
+        active_row = {"idx": None}
+
+        def find_row(py):
+            for idx, (y1, y2, _it, _hl, dis) in enumerate(row_regions):
+                if y1 <= py < y2:
+                    return None if dis else idx
+            return None
+
+        def set_active(idx):
+            if self._closed or self.top is None:
+                return
+            if idx == active_row["idx"]:
+                return
+            if active_row["idx"] is not None:
+                old_hl = row_regions[active_row["idx"]][3]
+                if old_hl is not None:
+                    cv.itemconfig(old_hl, state="hidden")
+            active_row["idx"] = idx
+            if idx is None:
+                cv.config(cursor="")
+                return
+            y1, _y2, item, hl, _dis = row_regions[idx]
+            if hl is not None:
+                cv.itemconfig(hl, state="normal")
+            cv.config(cursor="hand2")
+            if "submenu" in item:
+                self._open_sub(item["submenu"], x + w - overlap, y + y1)
+            else:
+                self._close_sub()
+
+        def on_motion(e):
+            if self._closed:
+                return
+            set_active(find_row(e.y))
+
+        def on_leave(_e):
+            if self._closed:
+                return
+            if self.child is None:
+                set_active(None)
+
+        def on_click(e):
+            if self._closed:
+                return "break"
+            idx = find_row(e.y)
+            if idx is None:
+                return "break"
+            y1, _y2, item, _hl, _dis = row_regions[idx]
+            if "submenu" in item:
+                self._open_sub(item["submenu"], x + w - overlap, y + y1)
+            elif item.get("command"):
+                cmd = item["command"]
+                self.root_menu().close()
+                try:
+                    cmd()
+                except Exception as exc:
+                    traceback.print_exc()
+                    try:
+                        app.show_toast(f"Action error: {type(exc).__name__}")
+                    except Exception:
+                        pass
+            return "break"
+
+        cv.bind("<Motion>", on_motion)
+        cv.bind("<Leave>", on_leave)
+        cv.bind("<Button-1>", on_click)
+
+        top.bind("<Escape>", lambda _e: self.root_menu().close())
+        top.update_idletasks()
+        top.lift()
+        self._opened_at = time.monotonic()
+        if self.parent_menu is None:
+            app.push_busy()
+            self._pushed_busy = True
+            app.active_menu = self
+            try:
+                top.focus_force()
+            except Exception:
+                pass
+            self._poll_job = top.after(120, self._poll_outside)
+
+    def _poll_outside(self):
+        self._poll_job = None
+        if self._closed or self.top is None:
+            return
+        try:
+            if not self.top.winfo_exists():
+                self.close()
+                return
+            if (time.monotonic() - self._opened_at) >= 0.35:
+                fw = self.top.focus_get()
+                if fw is None and not self._pointer_in_tree():
+                    self.close()
+                    return
+        except tk.TclError:
+            self.close()
+            return
+        except Exception:
+            pass
+        if not self._closed and self.top is not None:
+            try:
+                if self.top.winfo_exists():
+                    self._poll_job = self.top.after(120, self._poll_outside)
+            except tk.TclError:
+                self.close()
+
+    def _rect_of(self, m):
+        try:
+            if m.top is not None and m.top.winfo_exists():
+                tw, th = m.top.winfo_width(), m.top.winfo_height()
+                if tw > 1 and th > 1:
+                    return m.top.winfo_rootx(), m.top.winfo_rooty(), tw, th
+        except Exception:
+            pass
+        return m._rect
+
+    def _pointer_in_tree(self):
+        try:
+            px, py = self.app.root.winfo_pointerxy()
+        except Exception:
+            return False
+        m = self
+        while m is not None and m.top is not None:
+            tx, ty, tw, th = self._rect_of(m)
+            if tw > 0 and th > 0 and tx <= px < tx + tw and ty <= py < ty + th:
+                return True
+            m = m.child
+        return False
+
+    def contains_click(self, x_root, y_root):
+        m = self
+        while m is not None and m.top is not None:
+            tx, ty, tw, th = self._rect_of(m)
+            if tw > 0 and th > 0 and tx <= x_root < tx + tw and ty <= y_root < ty + th:
+                return True
+            m = m.child
+        return False
+
+    def root_menu(self):
+        m = self
+        while m.parent_menu is not None:
+            m = m.parent_menu
+        return m
+
+    def _close_sub(self):
+        if self.child is not None:
+            self.child.close()
+            self.child = None
+
+    def _open_sub(self, sub_items, sx=None, sy=None):
+        if self._closed or self.top is None:
+            return
+        self._close_sub()
+        px, py, pw, _ph = self._rect
+        if sx is None:
+            sx = px + pw - self.app.s(4)
+        if sy is None:
+            sy = py
+        sub = DarkPopupMenu(self.app, sub_items, parent_menu=self)
+        self.child = sub
+        sub.show(sx, sy, mon=self._mon, prefer_left=self._flipped_left)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._poll_job is not None:
+            job, self._poll_job = self._poll_job, None
+            try:
+                target = self.top if self.top is not None else self.app.root
+                target.after_cancel(job)
+            except Exception:
+                pass
+        self._close_sub()
+        if self.top is not None:
+            try:
+                self.top.destroy()
+            except Exception:
+                pass
+            self.top = None
+        if self.parent_menu is None:
+            if getattr(self.app, "active_menu", None) is self:
+                self.app.active_menu = None
+            if self._pushed_busy:
+                self._pushed_busy = False
+                self.app.pop_busy()
+
+
+# ----------------------------------------------------------------- table embedded in a note
+class NoteTable(tk.Frame):
+    MIN_W, MAX_W = 5, 24
+
+    def __init__(self, app, data=None):
+        super().__init__(app.text, bg=PANEL, cursor="arrow")
+        self.app = app
+        self.text = app.text
+        self.cells = []
+        self._set_fonts()
+
+        self.grid_frame = tk.Frame(self, bg=BORDER)
+        self.grid_frame.pack(anchor="w")
+
+        bar = tk.Frame(self, bg=PANEL)
+        bar.pack(anchor="w", pady=(app.s(3), 0))
+        actions = (
+            ("+ แถว", self.add_row, FG), ("+ คอลัมน์", self.add_col, FG),
+            ("− แถว", self.del_row, FG), ("− คอลัมน์", self.del_col, FG),
+            ("ลบตาราง", self.remove, RED),
+        )
+        for label, cmd, hover in actions:
+            b = tk.Label(bar, text=label, bg=PANEL, fg=MUTED, font=app.px_font(8.5),
+                         cursor="hand2", padx=app.s(4), pady=0)
+            b.pack(side="left")
+            b.bind("<Button-1>", lambda _e, c=cmd: (c(), "break")[1])
+            b.bind("<Enter>", lambda _e, w=b, h=hover: w.config(fg=h))
+            b.bind("<Leave>", lambda _e, w=b: w.config(fg=MUTED))
+            self._bind_wheel(b)
+        for w in (self, bar, self.grid_frame):
+            self._bind_wheel(w)
+
+        self._build(self._normalize(data))
+
+    @staticmethod
+    def _normalize(data):
+        rows = []
+        if isinstance(data, list):
+            for row in data[:200]:
+                if isinstance(row, list):
+                    rows.append(["" if c is None else str(c) for c in row])
+        if not rows:
+            return [["", "", ""] for _ in range(3)]
+        cols = max(1, min(20, max(len(r) for r in rows)))
+        return [(r + [""] * cols)[:cols] for r in rows]
+
+    def data(self):
+        return [[e.get() for e in row] for row in self.cells]
+
+    def encode(self):
+        raw = json.dumps(self.data(), ensure_ascii=False).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    @staticmethod
+    def decode(s):
+        return json.loads(base64.urlsafe_b64decode(s.encode("ascii")).decode("utf-8"))
+
+    def _set_fonts(self):
+        self.font = self.app.text_font()
+        self.font_b = self.app.px_font(self.app.font_size, "bold")
+
+    def refresh_font(self):
+        self._set_fonts()
+        self._build(self.data())
+
+    def _build(self, data, focus=None):
+        for row in self.cells:
+            for e in row:
+                e.destroy()
+        self.cells = []
+        s = self.app.s
+        for r, row in enumerate(data):
+            line = []
+            for c, val in enumerate(row):
+                hdr = (r == 0)
+                e = tk.Entry(
+                    self.grid_frame, bd=0, relief="flat", highlightthickness=0,
+                    bg=CHIP_HOVER if hdr else CHIP, fg=FG, insertbackground=FG,
+                    selectbackground="#4a4660", font=self.font_b if hdr else self.font,
+                )
+                e.insert(0, val)
+                e.grid(row=r, column=c, sticky="nsew", ipady=s(3), ipadx=s(4),
+                       padx=(1 if c == 0 else 0, 1), pady=(1 if r == 0 else 0, 1))
+                self._bind_cell(e, r, c)
+                line.append(e)
+            self.cells.append(line)
+        self._autosize()
+        if focus:
+            self.focus_cell(*focus)
+
+    def _bind_cell(self, e, r, c):
+        e.bind("<KeyRelease>", lambda _e: self._changed())
+        e.bind("<Key>", lambda ev, w=e: self._on_cell_key(ev, w))
+        for seq in ("<Return>", "<KP_Enter>"):
+            e.bind(seq, lambda _e: self._enter(r, c))
+        e.bind("<Down>", lambda _e: self.focus_cell(r + 1, c))
+        e.bind("<Up>", lambda _e: self.focus_cell(r - 1, c))
+        e.bind("<Button-1>", self._on_cell_click)
+        self._bind_wheel(e)
+        # v5.8.1: Ctrl+N / Ctrl+T / Ctrl+L / zoom also work inside table cells
+        self.app._bind_entry_shortcuts(e)
+
+    def _on_cell_click(self, _e):
+        self.app._focus_from_hover = False
+        try:
+            self.app.root.focus_force()
+        except tk.TclError:
+            pass
+        return None
+
+    def _on_cell_key(self, ev, w):
+        if getattr(ev, "char", "") == "=":
+            w.after_idle(self._calc_cell, w)
+
+    def _calc_cell(self, e):
+        try:
+            s = e.get()
+            at_end = e.index("insert") == len(s)
+        except tk.TclError:
+            return
+        if s.endswith("=") and at_end:
+            res = calc_tail(s[:-1])
+            if res is not None:
+                e.insert("end", " " + res)
+                self._changed()
+
+    def focus_cell(self, r, c):
+        if 0 <= r < len(self.cells) and 0 <= c < len(self.cells[0]):
+            cell = self.cells[r][c]
+            cell.focus_set()
+            cell.icursor("end")
+        return "break"
+
+    def _enter(self, r, c):
+        if r + 1 >= len(self.cells):
+            self.add_row(focus=(r + 1, c))
+        else:
+            self.focus_cell(r + 1, c)
+        return "break"
+
+    def _changed(self):
+        self._autosize()
+        self.app.schedule_save()
+
+    def _autosize(self):
+        if not self.cells:
+            return
+        for c in range(len(self.cells[0])):
+            longest = max(len(row[c].get()) for row in self.cells)
+            w = max(self.MIN_W, min(self.MAX_W, longest + 2))
+            for row in self.cells:
+                row[c].config(width=w)
+
+    def _bind_wheel(self, w):
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            w.bind(seq, self._wheel)
+
+    def _wheel(self, e):
+        ctrl, shift, _alt, _meta = self.app._event_mods(e)
+        if ctrl or shift:
+            return None
+        num = getattr(e, "num", 0)
+        delta = getattr(e, "delta", 0)
+        if num == 4 or (num != 5 and delta > 0):
+            step = -3
+        elif num == 5 or delta < 0:
+            step = 3
+        else:
+            return "break"
+        self.text.yview_scroll(step, "units")
+        return "break"
+
+    def add_row(self, focus=None):
+        d = self.data()
+        d.append([""] * len(d[0]))
+        self._build(d, focus)
+        self._changed()
+
+    def add_col(self):
+        self._build([row + [""] for row in self.data()])
+        self._changed()
+
+    def del_row(self):
+        d = self.data()
+        if len(d) > 1:
+            d.pop()
+            self._build(d)
+            self._changed()
+
+    def del_col(self):
+        d = self.data()
+        if len(d[0]) > 1:
+            self._build([row[:-1] for row in d])
+            self._changed()
+
+    def remove(self):
+        self.text.after_idle(self._do_remove)
+
+    def _do_remove(self):
+        t = self.text
+        try:
+            idx = t.index(str(self))
+        except tk.TclError:
+            return
+        t.delete(idx)
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        try:
+            t.focus_set()
+        except tk.TclError:
+            pass
+        self.app.after_edit()
+
+
+# ----------------------------------------------------------------- main app
+class QuickNotes:
+    def __init__(self):
+        dpi = enable_dpi_awareness()
+        r = self.root = tk.Tk()
+        r.title("Quick Notes")
+        self._set_window_icon()
+        r.overrideredirect(True)
+        r.attributes("-topmost", True)
+        if IS_WIN:
+            r.configure(bg=KEY)
+            r.attributes("-transparentcolor", KEY)
+            bgc = KEY
+        elif IS_MAC:
+            r.attributes("-transparent", True)
+            r.configure(bg="systemTransparent")
+            bgc = "systemTransparent"
+        else:
+            r.configure(bg=PANEL)
+            bgc = PANEL
+        self.bgc = bgc
+        self.aa = AAImageCache(ss=4)
+        self.active_menu = None
+        self._last_click_serial = None
+        self._last_key_serial = None
+        self._last_wheel_serial = None
+        self._zoom_grace_until = 0.0
+        self._focus_on_open = False
+        self._focus_from_hover = False
+        self._prev_hwnd = None
+        self._shortcuts_win = None
+        self.busy_count = 0
+        self.toast_job = None
+        self._quitting = False
+        self._taskbar_job = None
+        self._reshow_job = None
+        self._poll_job = None
+        self._step_job = None
+        self._delete_job = None
+        self._panel_img_ref = None
+        self._tab_img_refs = []
+        self._plus_img_refs = {}
+        self._note_img_refs = []
+
+        st = ttk.Style(r)
+        st.theme_use("clam")
+        st.configure(
+            "Dark.Horizontal.TScrollbar",
+            troughcolor=PANEL, background="#3a3846", bordercolor=PANEL,
+            lightcolor="#3a3846", darkcolor="#3a3846", arrowcolor=MUTED, relief="flat",
+        )
+        st.map("Dark.Horizontal.TScrollbar", background=[("active", "#4b4859")])
+        st.configure(
+            "Dark.Vertical.TScrollbar",
+            troughcolor=PANEL, background="#3a3846", bordercolor=PANEL,
+            lightcolor="#3a3846", darkcolor="#3a3846", arrowcolor=MUTED, relief="flat",
+        )
+        st.map("Dark.Vertical.TScrollbar", background=[("active", "#4b4859")])
+
+        self.sw, self.sh = r.winfo_screenwidth(), r.winfo_screenheight()
+
+        d = self.load()
+        self.side = d.get("side", "left")
+        self.pinned = d.get("pinned", False)
+        self.monitors = list_monitors(self.sw, self.sh)
+        saved = d.get("mon", ())
+        self.mon = saved if isinstance(saved, tuple) and saved in self.monitors else self.monitors[0]
+        self.scale = 1.0
+        self.dpi_scale = dpi
+        set_size(1.0, DEFAULT_TAB_SCALE, dpi)
+        self.scale = self.clamp_scale(d.get("scale", 1.0))
+        raw_tab = d.get("tab_scale", DEFAULT_TAB_SCALE)
+        self.tab_scale = round(max(MIN_TAB, min(MAX_TAB, float(raw_tab))), 2) if is_finite_num(raw_tab) else DEFAULT_TAB_SCALE
+        set_size(self.scale, self.tab_scale, dpi)
+        self._off = 0
+        raw_y = d.get("y")
+        if not is_finite_num(raw_y):
+            raw_y = self.mon[1] + int(120 * dpi)
+        max_y = max(self.mon[1], self.mon[1] + self.mon[3] - H - self.s(40))
+        self.y = max(self.mon[1], min(int(round(raw_y)), max_y))
+        raw_op = d.get("opacity", 0.97)
+        self.opacity = round(max(0.2, min(1.0, float(raw_op))), 2) if is_finite_num(raw_op) else 0.97
+        raw_fs = d.get("font_size", 12)
+        self.font_size = max(8, min(72, int(round(raw_fs)))) if is_finite_num(raw_fs) else 12
+        self.wrap = d.get("wrap", True)
+        self.notes = d.get("notes") or [make_note("Quick", COLORS[0])]
+        for idx, n in enumerate(self.notes):
+            n.setdefault("archived", False)
+            n.setdefault("reminders", [])
+            n["color"] = safe_hex(n.get("color"), COLORS[idx % len(COLORS)])
+            n.setdefault("text", "")
+            n.setdefault("title", "Note")
+        r.attributes("-alpha", self.opacity)
+
+        self.note = None
+        self.dragging = self.confirm = False
+        self.moved = False
+        self.press_note = None
+        self.save_job = None
+        self.tab_end = self.tab_y0()
+        self._plus_visible = False
+        self._plus_hovered = False
+        self._reset_plus_cb = None
+        self.x = self.hidden_x()
+        self.target = self.x
+        self.animating = False
+
+        self.cv = tk.Canvas(r, width=WIN_W, height=H, bg=bgc, highlightthickness=0, bd=0)
+        self.cv.place(x=0, y=0)
+        self.frame = tk.Frame(r, bg=PANEL)
+        self.build_panel()
+        self.layout()
+
+        self._bind_global_shortcuts(r)
+        r.bind_all("<ButtonPress-1>", self._global_click, add="+")
+
+        vis = self.visible()
+        if not vis:
+            self.notes.append(make_note("Quick", COLORS[0]))
+            vis = self.visible()
+        self.load_note(vis[0])
+        self.apply_geometry()
+        self.slide_to(self.shown_x(), focus_on_open=False)
+        r.protocol("WM_DELETE_WINDOW", self.quit)
+        self._taskbar_job = self.root.after(300, self.show_in_taskbar)
+        self.poll()
+
+    def _set_window_icon(self):
+        cands = [resource_path(APP_ICON)]
+        if getattr(sys, "frozen", False):
+            cands.append(sys.executable)
+        for c in cands:
+            if c and os.path.exists(c):
+                try:
+                    self.root.iconbitmap(default=c)
+                    return
+                except tk.TclError:
+                    continue
+
+    def _alive(self):
+        if self._quitting:
+            return False
+        try:
+            return bool(self.root.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _cancel_job(self, attr):
+        job = getattr(self, attr, None)
+        if job is not None:
+            setattr(self, attr, None)
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    def push_busy(self):
+        self.busy_count += 1
+
+    def pop_busy(self):
+        self.busy_count = max(0, self.busy_count - 1)
+
+    def _global_click(self, e):
+        if not self._alive():
+            return
+        m = self.active_menu
+        if m is not None:
+            if m._open_serial is not None and getattr(e, "serial", None) == m._open_serial:
+                return
+            if not m.contains_click(e.x_root, e.y_root):
+                m.close()
+        if (self.active_menu is None
+                and self._widget_in_main_window(getattr(e, "widget", None))
+                and self.is_slide_open()):
+            self._focus_from_hover = False
+            if (self.busy_count == 0
+                    and self._shortcuts_win is None
+                    and not self.is_window_focused()):
+                try:
+                    self.root.focus_force()
+                except tk.TclError:
+                    pass
+
+    # ------------------------------------------------------------ shortcut guards & focus
+    def _our_hwnd(self):
+        if not IS_WIN or not self._alive():
+            return None
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            return _win_get_parent(user32, self.root.winfo_id()) or None
+        except Exception:
+            return None
+
+    def _widget_in_main_window(self, widget):
+        if widget is None:
+            return False
+        try:
+            return widget.winfo_toplevel() is self.root
+        except (AttributeError, tk.TclError):
+            return False
+
+    def is_slide_open(self):
+        shown = self.shown_x()
+        return self.target == shown and not self.animating and abs(self.x - shown) <= 1
+
+    def _is_pointer_in_panel(self):
+        try:
+            mx, my = self.root.winfo_pointerxy()
+        except tk.TclError:
+            return False
+        return self.x <= mx < self.x + WIN_W and self.y <= my < self.y + H
+
+    def is_hovered(self):
+        return self._is_pointer_in_panel() or (time.monotonic() < self._zoom_grace_until)
+
+    def is_window_focused(self):
+        try:
+            fw = self.root.focus_displayof()
+            return fw is not None and fw.winfo_toplevel() is self.root
+        except tk.TclError:
+            return False
+
+    def is_editor_focused(self):
+        try:
+            return hasattr(self, "text") and self.root.focus_displayof() is self.text
+        except tk.TclError:
+            return False
+
+    def _event_mods(self, e):
+        state = getattr(e, "state", 0)
+        ctrl = bool(state & 0x0004)
+        shift = bool(state & 0x0001)
+        if IS_WIN:
+            alt = bool(state & 0x20000)
+            meta = False
+        elif IS_MAC:
+            alt = bool(state & 0x0010)
+            meta = bool(state & 0x0008)
+        else:
+            alt = bool(state & 0x0008)
+            meta = bool(state & 0x0040)
+        return ctrl, shift, alt, meta
+
+    def _dedup_key_event(self, e):
+        serial = getattr(e, "serial", None)
+        if serial:
+            if serial == self._last_key_serial:
+                return True
+            self._last_key_serial = serial
+        return False
+
+    def _dedup_wheel_event(self, e):
+        serial = getattr(e, "serial", None)
+        if serial:
+            if serial == self._last_wheel_serial:
+                return True
+            self._last_wheel_serial = serial
+        return False
+
+    def _can_use_key_shortcut(self):
+        return (
+            not self._quitting
+            and self.busy_count == 0
+            and not self.dragging
+            and self.is_slide_open()
+            and self.is_window_focused()
+        )
+
+    def _can_use_wheel_shortcut(self):
+        return (
+            not self._quitting
+            and self.busy_count == 0
+            and not self.dragging
+            and self.is_slide_open()
+            and self.is_hovered()
+        )
+
+    def _can_use_editor_shortcut(self):
+        return self._can_use_key_shortcut() and self.is_editor_focused()
+
+    def _acquire_focus(self, from_hover=False):
+        if (not self._alive() or self.busy_count > 0 or self.dragging
+                or self.active_menu is not None or self._shortcuts_win is not None):
+            return
+        if not self.is_slide_open():
+            return
+        try:
+            self.root.lift()
+            self.root.focus_force()
+            if hasattr(self, "text") and self.text.winfo_exists():
+                fw = self.root.focus_displayof()
+                if not (hasattr(self, "title_entry") and fw is self.title_entry):
+                    self.text.focus_set()
+            self._focus_from_hover = bool(from_hover)
+        except tk.TclError:
+            pass
+
+    def _release_focus(self):
+        self._prev_hwnd = None
+        self._focus_from_hover = False
+        self._focus_on_open = False
+        if not self._alive():
+            return
+        try:
+            fw = self.root.focus_displayof()
+            if fw is not None and fw.winfo_toplevel() is self.root:
+                if hasattr(self, "cv") and self.cv.winfo_exists():
+                    self.cv.focus_set()
+        except tk.TclError:
+            pass
+
+    def _handle_key_shortcut(self, e, action, allow_shift=False):
+        if e is not None:
+            if not self._widget_in_main_window(getattr(e, "widget", None)):
+                return None
+            ctrl, shift, alt, meta = self._event_mods(e)
+            if not ctrl or alt or meta:
+                return None
+            if shift and not allow_shift:
+                return None
+            if self._dedup_key_event(e):
+                return "break"
+        if not self._can_use_key_shortcut():
+            return "break"
+        action()
+        return "break"
+
+    def _bind_entry_shortcuts(self, widget):
+        for seq in ("<Control-n>", "<Control-N>"):
+            widget.bind(seq, self._shortcut_new_note)
+        for seq in ("<Control-equal>", "<Control-plus>", "<Control-KP_Add>"):
+            widget.bind(seq, self._shortcut_zoom_in)
+        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            widget.bind(seq, self._shortcut_zoom_out)
+        for seq in ("<Control-Key-0>", "<Control-KP_0>"):
+            widget.bind(seq, self._shortcut_zoom_reset)
+        # v5.8.1: table / divider at widget level (beats Text/Entry Ctrl+T "transpose")
+        for seq in ("<Control-t>", "<Control-T>"):
+            widget.bind(seq, self._shortcut_table)
+        for seq in ("<Control-l>", "<Control-L>"):
+            widget.bind(seq, self._shortcut_divider)
+        if IS_WIN:
+            widget.bind("<Control-KeyPress>", self._shortcut_win_ctrl_keypress, add="+")
+
+    def _bind_global_shortcuts(self, r):
+        for seq in ("<Control-equal>", "<Control-plus>", "<Control-KP_Add>"):
+            r.bind_all(seq, self._shortcut_zoom_in)
+        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            r.bind_all(seq, self._shortcut_zoom_out)
+        for seq in ("<Control-Key-0>", "<Control-KP_0>"):
+            r.bind_all(seq, self._shortcut_zoom_reset)
+        for seq in ("<Control-n>", "<Control-N>"):
+            r.bind_all(seq, self._shortcut_new_note)
+        for seq in ("<Control-t>", "<Control-T>"):
+            r.bind_all(seq, self._shortcut_table)
+        for seq in ("<Control-l>", "<Control-L>"):
+            r.bind_all(seq, self._shortcut_divider)
+        if IS_WIN:
+            r.bind_all("<Control-KeyPress>", self._shortcut_win_ctrl_keypress, add="+")
+        for seq in ("<Control-MouseWheel>", "<Control-Button-4>", "<Control-Button-5>"):
+            r.bind_all(seq, self.on_zoom_wheel)
+        for seq in ("<Shift-MouseWheel>", "<Shift-Button-4>", "<Shift-Button-5>"):
+            r.bind_all(seq, self.on_hscroll)
+
+    # ------------------------------------------------------------ scaling helpers
+    def eff(self):
+        return self.scale * self.dpi_scale
+
+    def s(self, n):
+        return max(1, int(round(n * self.eff())))
+
+    def px_font(self, pt, weight=None):
+        px = max(9, int(round(pt * (96.0 / 72.0) * self.eff())))
+        return (FONT, -px, weight) if weight else (FONT, -px)
+
+    def text_font(self):
+        return self.px_font(self.font_size)
+
+    def tab_y0(self):
+        return int(round(TAB_Y0 * self.eff()))
+
+    def clamp_scale(self, v):
+        if not is_finite_num(v):
+            return 1.0
+        top = max(MIN_SCALE, min(MAX_SCALE, (self.mon[3] - int(40 * self.dpi_scale)) / (BASE_H * self.dpi_scale)))
+        return round(max(MIN_SCALE, min(top, float(v))), 2)
+
+    def bump(self, delta):
+        if self.is_slide_open():
+            self._zoom_grace_until = time.monotonic() + ZOOM_GRACE_SEC
+        self.set_scale(round(self.scale * 100 + delta) / 100)
+
+    def set_scale(self, v):
+        if not is_finite_num(v):
+            return
+        v = self.clamp_scale(v)
+        if self.is_slide_open():
+            self._zoom_grace_until = time.monotonic() + ZOOM_GRACE_SEC
+        if abs(v - self.scale) < 0.001:
+            return
+        self._cancel_job("_step_job")
+        self.animating = False
+
+        focus_target = None
+        cursor_idx = None
+        title_cursor = None
+        yview_top = 0.0
+        xview_left = 0.0
+        try:
+            fw = self.root.focus_displayof()
+            if fw is not None and fw.winfo_toplevel() is self.root:
+                if hasattr(self, "text") and fw is self.text:
+                    focus_target = "text"
+                    cursor_idx = self.text.index("insert")
+                    yview_top = self.text.yview()[0]
+                    xview_left = self.text.xview()[0]
+                elif hasattr(self, "title_entry") and fw is self.title_entry:
+                    focus_target = "title"
+                    title_cursor = self.title_entry.index("insert")
+                else:
+                    focus_target = "root"
+        except tk.TclError:
+            pass
+
+        self.commit()
+        if focus_target is not None:
+            try:
+                self.cv.focus_set()
+            except tk.TclError:
+                pass
+
+        self.scale = v
+        set_size(v, self.tab_scale, self.dpi_scale)
+        self.aa.clear()
+        mx, my, mw, mh = self.mon
+        self.y = max(my, min(self.y, my + mh - H - self.s(40)))
+        self.cv.config(width=WIN_W, height=H)
+        self.cv.place(x=0, y=0)
+        self.frame.destroy()
+        self.frame = tk.Frame(self.root, bg=PANEL)
+        self.build_panel()
+        self._off = 0
+        self.x = self.target = self.shown_x()
+        self._set_plus_visible(True)
+        self.layout()
+        if self.note is not None:
+            self.load_note(self.note)
+        self.apply_geometry()
+
+        if focus_target == "text":
+            try:
+                self.text.focus_set()
+                self.root.update_idletasks()
+                if cursor_idx is not None:
+                    self.text.mark_set("insert", cursor_idx)
+                    self.text.yview_moveto(yview_top)
+                    self.text.xview_moveto(xview_left)
+            except tk.TclError:
+                pass
+        elif focus_target == "title":
+            try:
+                self.title_entry.focus_set()
+                if title_cursor is not None:
+                    self.title_entry.icursor(title_cursor)
+            except tk.TclError:
+                pass
+        elif focus_target == "root":
+            try:
+                self.cv.focus_set()
+            except tk.TclError:
+                pass
+
+        self.show_toast(f"Size: {round(v * 100)}%")
+        self.save()
+
+    def scale_dialog(self):
+        d, body, close = self.small_dialog("Size")
+        tk.Label(body, text=f"Size in % ({round(MIN_SCALE * 100)}–{round(MAX_SCALE * 100)}):",
+                 bg=PANEL, fg=FG, font=self.px_font(10)).pack(pady=(self.s(12), self.s(8)))
+        var = tk.StringVar(value=str(round(self.scale * 100)))
+        e = self.dark_entry(body, var, width=9)
+        e.pack()
+        e.focus_set()
+        e.select_range(0, "end")
+
+        def ok(_=None):
+            try:
+                p = float(var.get().strip().replace("%", ""))
+            except ValueError:
+                return
+            if not math.isfinite(p) or p <= 0:
+                return
+            close()
+            self.set_scale(p / 100.0)
+
+        e.bind("<Return>", ok)
+        self.dialog_buttons(body, [("Cancel", close, False), ("Apply", ok, True)])
+
+    def on_zoom_wheel(self, e):
+        if not self._widget_in_main_window(getattr(e, "widget", None)):
+            return None
+        ctrl, shift, alt, meta = self._event_mods(e)
+        if not ctrl or shift or alt or meta:
+            return None
+        if self._dedup_wheel_event(e):
+            return "break"
+        if not self._can_use_wheel_shortcut():
+            return "break"
+        self._zoom_grace_until = time.monotonic() + ZOOM_GRACE_SEC
+        num = getattr(e, "num", 0)
+        delta = getattr(e, "delta", 0)
+        if num == 4 or (num != 5 and delta > 0):
+            self.bump(10)
+        elif num == 5 or delta < 0:
+            self.bump(-10)
+        return "break"
+
+    # ------------------------------------------------------------ tab bar size
+    def bump_tab(self, delta):
+        self.set_tab_scale(round(self.tab_scale * 100 + delta) / 100)
+
+    def set_tab_scale(self, v):
+        if not is_finite_num(v):
+            return
+        v = round(max(MIN_TAB, min(MAX_TAB, float(v))), 2)
+        if abs(v - self.tab_scale) < 0.001:
+            return
+        self._cancel_job("_step_job")
+        self.animating = False
+        self.tab_scale = v
+        set_size(self.scale, v, self.dpi_scale)
+        self.cv.config(width=WIN_W)
+        self.cv.place(x=0, y=0)
+        self._off = 0
+        self.x = self.target = self.shown_x()
+        self._set_plus_visible(True)
+        self.layout()
+        self.apply_geometry()
+        self.show_toast(f"Tab bar: {round(v * 100)}%")
+        self.save()
+
+    def tab_dialog(self):
+        d, body, close = self.small_dialog("Tab bar size")
+        tk.Label(body, text=f"Tab bar size in % ({round(MIN_TAB * 100)}–{round(MAX_TAB * 100)}):",
+                 bg=PANEL, fg=FG, font=self.px_font(10)).pack(pady=(self.s(12), self.s(8)))
+        var = tk.StringVar(value=str(round(self.tab_scale * 100)))
+        e = self.dark_entry(body, var, width=9)
+        e.pack()
+        e.focus_set()
+        e.select_range(0, "end")
+
+        def ok(_=None):
+            try:
+                p = float(var.get().strip().replace("%", ""))
+            except ValueError:
+                return
+            if not math.isfinite(p) or p <= 0:
+                return
+            close()
+            self.set_tab_scale(p / 100.0)
+
+        e.bind("<Return>", ok)
+        self.dialog_buttons(body, [("Cancel", close, False), ("Apply", ok, True)])
+
+    def tab_menu_items(self):
+        cur = round(self.tab_scale * 100)
+        items = [
+            {"label": "Bigger (+10%)", "command": lambda: self.bump_tab(10)},
+            {"label": "Smaller (-10%)", "command": lambda: self.bump_tab(-10)},
+            {"sep": True},
+        ]
+        for p in (50, 75, 100, 117, 125, 150, 175, 200):
+            items.append({
+                "label": f"{p}%",
+                "right": "✓" if p == cur else "",
+                "checked": p == cur,
+                "command": lambda p=p: self.set_tab_scale(p / 100),
+            })
+        items += [
+            {"sep": True},
+            {"label": "Custom…", "command": self.tab_dialog},
+            {"label": "Reset to 117% (default)", "command": lambda: self.set_tab_scale(DEFAULT_TAB_SCALE)},
+        ]
+        return items
+
+    def tab_size_popup(self, open_serial=None):
+        self.popup_items(self.tab_menu_items(), tag="tab_size", open_serial=open_serial)
+
+    # ------------------------------------------------------------ taskbar
+    def show_in_taskbar(self):
+        self._taskbar_job = None
+        if not IS_WIN or not self._alive():
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            GWL_EXSTYLE = -20
+            WS_EX_APPWINDOW = 0x00040000
+            WS_EX_TOOLWINDOW = 0x00000080
+            user32 = ctypes.windll.user32
+            self.root.update_idletasks()
+            hwnd = _win_get_parent(user32, self.root.winfo_id())
+            if not hwnd:
+                return
+            long_ptr = _win_long_ptr_type()
+            if ctypes.sizeof(ctypes.c_void_p) == 8:
+                get_wl = user32.GetWindowLongPtrW
+                set_wl = user32.SetWindowLongPtrW
+            else:
+                get_wl = user32.GetWindowLongW
+                set_wl = user32.SetWindowLongW
+            get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_wl.restype = long_ptr
+            set_wl.argtypes = [wintypes.HWND, ctypes.c_int, long_ptr]
+            set_wl.restype = long_ptr
+            style = get_wl(hwnd, GWL_EXSTYLE)
+            style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+            set_wl(hwnd, GWL_EXSTYLE, style)
+            if not self._alive():
+                return
+            self.root.withdraw()
+            self._cancel_job("_reshow_job")
+            self._reshow_job = self.root.after(20, self._reshow)
+        except Exception:
+            pass
+
+    def _reshow(self):
+        self._reshow_job = None
+        if not self._alive():
+            return
+        try:
+            self.root.deiconify()
+            self.root.attributes("-topmost", True)
+            self.apply_geometry()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------ atomic persistence
+    def load(self):
+        for path in (SAVE_FILE, BACKUP_FILE):
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    continue
+                if "notes" in data:
+                    raw_notes = data["notes"]
+                    if not isinstance(raw_notes, list):
+                        continue
+                    if raw_notes and not any(isinstance(item, dict) for item in raw_notes):
+                        continue
+                return sanitize_data(data)
+            except Exception:
+                continue
+        return sanitize_data({})
+
+    def save(self):
+        self._cancel_job("save_job")
+        self.commit()
+        clean_notes = []
+        for idx, n in enumerate(self.notes):
+            sn = sanitize_note(n, idx)
+            if sn is not None:
+                clean_notes.append(sn)
+        data = {
+            "side": self.side if self.side in ("left", "right") else "left",
+            "pinned": bool(self.pinned),
+            "y": int(round(self.y)) if is_finite_num(self.y) else 0,
+            "mon": [int(round(v)) for v in self.mon] if len(self.mon) == 4 and all(is_finite_num(v) for v in self.mon) else [],
+            "opacity": round(max(0.2, min(1.0, float(self.opacity))), 2) if is_finite_num(self.opacity) else 0.97,
+            "font_size": max(8, min(72, int(round(self.font_size)))) if is_finite_num(self.font_size) else 12,
+            "wrap": bool(self.wrap),
+            "scale": float(self.scale) if is_finite_num(self.scale) else 1.0,
+            "tab_scale": float(self.tab_scale) if is_finite_num(self.tab_scale) else DEFAULT_TAB_SCALE,
+            "notes": clean_notes,
+        }
+        tmp = SAVE_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(SAVE_FILE):
+                try:
+                    shutil.copy2(SAVE_FILE, BACKUP_FILE)
+                except Exception:
+                    pass
+            os.replace(tmp, SAVE_FILE)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+
+    def schedule_save(self, _=None):
+        self._cancel_job("save_job")
+        if self._alive():
+            self.save_job = self.root.after(600, self.save)
+
+    # ------------------------------------------------------------ geometry
+    def shown_x(self):
+        mx, _, mw, _ = self.mon
+        return mx if self.side == "left" else mx + mw - WIN_W
+
+    def hidden_x(self):
+        mx, _, mw, _ = self.mon
+        return mx + TABW - WIN_W if self.side == "left" else mx + mw - TABW
+
+    def panel_x(self):
+        return 0 if self.side == "left" else TABW + GAP
+
+    def apply_geometry(self):
+        mx, _, mw, _ = self.mon
+        left = max(self.x, mx)
+        right = min(self.x + WIN_W, mx + mw)
+        w = max(1, right - left)
+        off = self.x - left
+        inset = self.s(6)
+        self.root.geometry(f"{int(w)}x{int(H)}+{int(round(left))}+{int(round(self.y))}")
+        if off != self._off:
+            self._off = off
+            self.cv.place(x=off, y=0)
+            self.frame.place(x=self.panel_x() + inset + off, y=inset)
+
+    def layout(self):
+        px = self.panel_x()
+        inset = self.s(6)
+        self.cv.delete("bg")
+        if HAS_PIL:
+            img = self.aa.rounded_rect(
+                PW, H, RADIUS, PANEL, BORDER, max(1, self.s(1)),
+                outer_bg=None if IS_MAC else PANEL, is_win_key=IS_WIN,
+            )
+            self.cv.create_image(px, 0, anchor="nw", image=img, tags="bg")
+            self._panel_img_ref = img
+        else:
+            round_rect(self.cv, px + 1, 1, px + PW - 1, H - 1, RADIUS,
+                       fill=PANEL, outline=BORDER, width=max(1, self.s(1)), tags="bg")
+        self.cv.tag_lower("bg")
+        self.frame.place(x=px + inset + self._off, y=inset, width=PW - inset * 2, height=H - inset * 2)
+        self.draw_tabs()
+
+    # ------------------------------------------------------------ anti-aliased widgets
+    def make_icon_btn(self, parent, icon_name, cmd, hover_bg=CHIP_HOVER, hover_fg=FG, bg=PANEL, stop_prop=False):
+        box = self.s(26)
+        ico_sz = self.s(15)
+        rad = self.s(6)
+        cv = tk.Canvas(parent, width=box, height=box, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        state = {"active": False, "hover": False, "fg": MUTED, "bg": bg, "filled": False}
+
+        def render():
+            cv.delete("all")
+            cur_bg = hover_bg if state["hover"] else (PIN_ACTIVE_BG if state["active"] else state["bg"])
+            cur_fg = hover_fg if state["hover"] else (GOLD if state["active"] else state["fg"])
+            if cur_bg != bg:
+                if HAS_PIL:
+                    pimg = self.aa.rounded_rect(box, box, rad, cur_bg, None, 0, outer_bg=bg, is_win_key=False)
+                    cv.create_image(0, 0, anchor="nw", image=pimg)
+                    cv._pill_ref = pimg
+                else:
+                    round_rect(cv, 0, 0, box, box, rad, fill=cur_bg, outline="")
+            if HAS_PIL:
+                im = self.aa.icon(icon_name, ico_sz, cur_fg, cur_bg, filled=state["filled"])
+                cv.create_image(box / 2, box / 2, anchor="center", image=im)
+                cv._ico_ref = im
+            else:
+                cv.create_text(box / 2, box / 2, text=FALLBACK_GLYPHS.get(icon_name, "?"),
+                               fill=cur_fg, font=self.px_font(11))
+
+        def on_btn_click(e):
+            if stop_prop:
+                self._last_click_serial = getattr(e, "serial", None)
+            cmd()
+            if stop_prop:
+                return "break"
+
+        cv.bind("<Button-1>", on_btn_click)
+        cv.bind("<Enter>", lambda _e: (state.update(hover=True), render()))
+        cv.bind("<Leave>", lambda _e: (state.update(hover=False), render()))
+        cv._set_state = lambda **kw: (state.update(kw), render())
+        render()
+        return cv
+
+    def make_chip(self, parent, label, cmd, icon_name=None):
+        f = self.px_font(9)
+        fm = tkfont.Font(font=f)
+        ico_sz = self.s(12) if icon_name else 0
+        gap = self.s(4) if icon_name else 0
+        pad_x = self.s(9)
+        tw = fm.measure(label)
+        w = pad_x * 2 + ico_sz + gap + tw
+        h = self.s(26)
+        rad = self.s(7)
+        cv = tk.Canvas(parent, width=w, height=h, bg=PANEL, highlightthickness=0, bd=0, cursor="hand2")
+        cv.pack(side="left", padx=(0, self.s(5)))
+
+        def render(hover=False):
+            cv.delete("all")
+            cbg = CHIP_HOVER if hover else CHIP
+            cbdr = "#4a4758" if hover else BORDER
+            if HAS_PIL:
+                img = self.aa.rounded_rect(w, h, rad, cbg, cbdr, max(1, self.s(1)),
+                                           outer_bg=PANEL, is_win_key=False)
+                cv.create_image(0, 0, anchor="nw", image=img)
+                cv._bg_ref = img
+            else:
+                round_rect(cv, 1, 1, w - 1, h - 1, rad, fill=cbg, outline=cbdr, width=1)
+            lx = pad_x
+            if icon_name:
+                if HAS_PIL:
+                    im = self.aa.icon(icon_name, ico_sz, FG, cbg)
+                    cv.create_image(lx + ico_sz / 2, h / 2, anchor="center", image=im)
+                    cv._ico_ref = im
+                else:
+                    cv.create_text(lx + ico_sz / 2, h / 2, text=FALLBACK_GLYPHS.get(icon_name, ""),
+                                   fill=FG, font=f)
+                lx += ico_sz + gap
+            cv.create_text(lx, h / 2, anchor="w", text=label, fill=FG, font=f)
+
+        cv.bind("<Button-1>", lambda _e: cmd())
+        cv.bind("<Enter>", lambda _e: render(True))
+        cv.bind("<Leave>", lambda _e: render(False))
+        render(False)
+        return cv
+
+    def make_flat_btn(self, parent, label, cmd, icon_name=None, side="left", hover_fg=FG):
+        f = self.px_font(10)
+        fm = tkfont.Font(font=f)
+        ico_sz = self.s(13) if icon_name else 0
+        gap = self.s(5) if icon_name else 0
+        pad_x = self.s(6)
+        w = pad_x * 2 + ico_sz + gap + fm.measure(label)
+        h = self.s(24)
+        cv = tk.Canvas(parent, width=w, height=h, bg=PANEL, highlightthickness=0, bd=0, cursor="hand2")
+        cv.pack(side=side)
+        state = {"label": label, "icon": icon_name, "fg": MUTED, "hover": False, "hover_fg": hover_fg}
+
+        def render():
+            cv.delete("all")
+            cur_fg = state["hover_fg"] if state["hover"] else state["fg"]
+            cur_w = pad_x * 2 + ico_sz + gap + fm.measure(state["label"])
+            if int(cv.cget("width")) != cur_w:
+                cv.config(width=cur_w)
+            lx = pad_x
+            if state["icon"]:
+                if HAS_PIL:
+                    im = self.aa.icon(state["icon"], ico_sz, cur_fg, PANEL)
+                    cv.create_image(lx + ico_sz / 2, h / 2, anchor="center", image=im)
+                    cv._ico_ref = im
+                else:
+                    cv.create_text(lx + ico_sz / 2, h / 2, text=FALLBACK_GLYPHS.get(state["icon"], ""),
+                                   fill=cur_fg, font=f)
+                lx += ico_sz + gap
+            cv.create_text(lx, h / 2, anchor="w", text=state["label"], fill=cur_fg, font=f)
+
+        cv.bind("<Button-1>", lambda _e: cmd())
+        cv.bind("<Enter>", lambda _e: (state.update(hover=True), render()))
+        cv.bind("<Leave>", lambda _e: (state.update(hover=False), render()))
+        cv._set = lambda **kw: (state.update(kw), render())
+        render()
+        return cv
+
+    def make_rounded_btn(self, parent, label, cmd, primary=False, width=None):
+        f = self.px_font(10, "bold" if primary else None)
+        fm = tkfont.Font(font=f)
+        pad_x = self.s(14)
+        w = width if width else max(self.s(76), fm.measure(label) + pad_x * 2)
+        h = self.s(30)
+        rad = self.s(8)
+        cv = tk.Canvas(parent, width=w, height=h, bg=PANEL, highlightthickness=0, bd=0, cursor="hand2")
+
+        def render(hover=False):
+            cv.delete("all")
+            if primary:
+                cbg = "#f8d068" if hover else GOLD
+                cbdr = cbg
+                cfg = "#14131a"
+            else:
+                cbg = CHIP_HOVER if hover else CHIP
+                cbdr = "#4a4758" if hover else BORDER
+                cfg = FG
+            if HAS_PIL:
+                img = self.aa.rounded_rect(w, h, rad, cbg, cbdr, 1, outer_bg=PANEL, is_win_key=False)
+                cv.create_image(0, 0, anchor="nw", image=img)
+                cv._bg_ref = img
+            else:
+                round_rect(cv, 1, 1, w - 1, h - 1, rad, fill=cbg, outline=cbdr)
+            cv.create_text(w / 2, h / 2, anchor="center", text=label, fill=cfg, font=f)
+
+        cv.bind("<Button-1>", lambda _e: cmd())
+        cv.bind("<Enter>", lambda _e: render(True))
+        cv.bind("<Leave>", lambda _e: render(False))
+        render(False)
+        return cv
+
+    def dark_entry(self, parent, var, width=10):
+        wrap = tk.Frame(parent, bg=BORDER, padx=1, pady=1)
+        e = tk.Entry(
+            wrap, textvariable=var, width=width, justify="center",
+            bg=CHIP, fg=FG, insertbackground=FG, selectbackground="#4a4660",
+            relief="flat", bd=self.s(5), highlightthickness=0, font=self.px_font(11),
+        )
+        e.pack()
+        wrap.pack()
+        return e
+
+    # ------------------------------------------------------------ panel construction
+    def build_panel(self):
+        f = self.frame
+
+        hd = tk.Frame(f, bg=PANEL)
+        hd.pack(fill="x", padx=self.s(10), pady=(self.s(8), self.s(4)))
+        ds = self.s(16)
+        self.dot = tk.Canvas(hd, width=ds, height=ds, bg=PANEL, highlightthickness=0, bd=0, cursor="hand2")
+        self.dot.pack(side="left")
+        self.dot_color = GOLD
+        self._render_dot()
+
+        title_font = self.px_font(12, "bold")
+        title_fm = tkfont.Font(font=title_font)
+        self.title_var = tk.StringVar()
+        title = tk.Entry(
+            hd, textvariable=self.title_var, bg=PANEL, fg=FG, insertbackground=FG,
+            relief="flat", bd=0, highlightthickness=0, width=11,
+            font=title_font,
+        )
+        title.pack(side="left", padx=(self.s(7), self.s(4)), fill="x", expand=True)
+        title.bind("<KeyRelease>", self.schedule_save)
+        self._bind_entry_shortcuts(title)
+        self.title_entry = title
+        self.hd = hd
+
+        title_drag = {"active": False, "moved": False, "start": (0, 0)}
+
+        def title_in_blank(px):
+            try:
+                xv = title.xview()
+                if xv[0] > 0.0 or xv[1] < 1.0:
+                    return False
+                text_end = title_fm.measure(self.title_var.get()) + self.s(6)
+                return px > text_end
+            except Exception:
+                return False
+
+        def on_title_motion(e):
+            if title_drag["active"]:
+                return
+            try:
+                title.config(cursor="fleur" if title_in_blank(e.x) else "xterm")
+            except Exception:
+                pass
+
+        def on_title_leave(_e):
+            if not title_drag["active"]:
+                try:
+                    title.config(cursor="")
+                except Exception:
+                    pass
+
+        def on_title_press(e):
+            self._focus_from_hover = False
+            if title_in_blank(e.x):
+                if self.active_menu is not None and not self.active_menu.contains_click(e.x_root, e.y_root):
+                    self.active_menu.close()
+                title_drag["active"] = True
+                title_drag["moved"] = False
+                title_drag["start"] = (e.x_root, e.y_root)
+                self.drag_start(e)
+                try:
+                    title.config(cursor="fleur")
+                except Exception:
+                    pass
+                return "break"
+            self.root.focus_force()
+
+        def on_title_drag(e):
+            if not title_drag["active"]:
+                return
+            if not title_drag["moved"]:
+                sx, sy = title_drag["start"]
+                if abs(e.x_root - sx) + abs(e.y_root - sy) < self.s(4):
+                    return "break"
+                title_drag["moved"] = True
+            self.drag_move(e)
+            return "break"
+
+        def on_title_release(e):
+            if not title_drag["active"]:
+                return
+            moved = title_drag["moved"]
+            title_drag["active"] = False
+            title_drag["moved"] = False
+            if moved:
+                self.drag_end(e)
+            else:
+                self.dragging = False
+                self.root.focus_force()
+                title.focus_set()
+                title.icursor("end")
+            return "break"
+
+        title.bind("<Motion>", on_title_motion)
+        title.bind("<Leave>", on_title_leave)
+        title.bind("<ButtonPress-1>", on_title_press)
+        title.bind("<B1-Motion>", on_title_drag)
+        title.bind("<ButtonRelease-1>", on_title_release)
+
+        close_btn = self.make_icon_btn(hd, "close", self.quit, hover_bg=CLOSE_HOVER_BG, hover_fg=RED)
+        close_btn.pack(side="right", padx=(self.s(2), 0))
+        gear_btn = self.make_icon_btn(hd, "gear", self.open_menu, stop_prop=True)
+        gear_btn.pack(side="right", padx=(self.s(2), 0))
+        self.gear_btn = gear_btn
+        self.pin = self.make_icon_btn(hd, "pin", self.toggle_pin, hover_bg=CHIP_HOVER, hover_fg=FG)
+        self.pin.pack(side="right", padx=(self.s(2), 0))
+
+        self.dot.bind("<Button-1>", lambda _e: self.toggle_palette())
+        hd.config(cursor="fleur")
+        hd.bind("<ButtonPress-1>", self.drag_start)
+        hd.bind("<B1-Motion>", self.drag_move)
+        hd.bind("<ButtonRelease-1>", self.drag_end)
+        self.refresh_pin()
+
+        # Toolbar row 1
+        tb = tk.Frame(f, bg=PANEL)
+        tb.pack(fill="x", padx=self.s(10), pady=(self.s(3), self.s(5)))
+        self.make_chip(tb, "Task", self.add_task, icon_name="task")
+        self.make_chip(tb, "Copy", self.add_copy, icon_name="copy")
+        self.make_chip(tb, "Remind", self.reminder_dialog, icon_name="remind")
+        self.make_chip(tb, "Aa", self.cycle_font)
+
+        # Toolbar row 2 (v5.8.1): Table / Line / Image / = Calc
+        tb2 = tk.Frame(f, bg=PANEL)
+        tb2.pack(fill="x", padx=self.s(10), pady=(0, self.s(8)))
+        self.make_chip(tb2, "Table", self.insert_table, icon_name="table")
+        self.make_chip(tb2, "Line", self.insert_divider_line, icon_name="divider")
+        self.make_chip(tb2, "Image", self.insert_image_cmd, icon_name="image")
+        self.make_chip(tb2, "= Calc", self.calc_button)
+        tk.Frame(f, bg=BORDER, height=1).pack(fill="x")
+
+        ft = tk.Frame(f, bg=PANEL)
+        ft.pack(side="bottom", fill="x", padx=self.s(10), pady=(self.s(4), self.s(8)))
+        self.make_flat_btn(ft, "Archive", self.archive, icon_name="archive", side="left")
+        self.del_btn = self.make_flat_btn(ft, "Delete", self.delete_note, icon_name="trash",
+                                          side="right", hover_fg=RED)
+
+        self.text = tk.Text(
+            f, wrap="word", bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
+            bd=0, highlightthickness=0, padx=self.s(14), pady=self.s(12), undo=True,
+            selectbackground="#4a4660", font=self.text_font(),
+            spacing1=self.s(2), spacing3=self.s(2),
+        )
+        self.text.pack(fill="both", expand=True)
+        self.text.tag_configure("done", overstrike=True, foreground=MUTED)
+        self.text.tag_configure("copybtn", foreground=GOLD)
+        self.text.tag_configure("calc", foreground=CALC_FG)
+        for tag in ("box", "copybtn"):
+            self.text.tag_bind(tag, "<Enter>", lambda _e: self.text.config(cursor="hand2"))
+            self.text.tag_bind(tag, "<Leave>", lambda _e: self.text.config(cursor="xterm"))
+        self.placeholder = tk.Label(self.text, text="Click anywhere to write", bg=PANEL,
+                                    fg=MUTED, font=self.px_font(11))
+        self.placeholder.bind(
+            "<Button-1>",
+            lambda _e: (setattr(self, "_focus_from_hover", False), self.root.focus_force(), self.text.focus_set()),
+        )
+        self.text.bind("<KeyRelease>", self.after_edit)
+        self.text.bind("<Button-1>", self.on_click)
+        self.text.bind("<Return>", self.on_return)
+        self._bind_entry_shortcuts(self.text)
+        self.text.bind("<<Paste>>", self._on_paste_event)
+        self.text.bind("<Key>", self._on_text_key, add="+")
+        for seq in ("<Control-MouseWheel>", "<Control-Button-4>", "<Control-Button-5>"):
+            self.text.bind(seq, self.on_zoom_wheel)
+
+        self.toast = tk.Canvas(f, width=self.s(120), height=self.s(28),
+                               bg=PANEL, highlightthickness=0, bd=0)
+
+        self.hscroll = ttk.Scrollbar(f, orient="horizontal", style="Dark.Horizontal.TScrollbar",
+                                     command=self.text.xview)
+        self.text.config(xscrollcommand=self.hscroll.set)
+        for seq in ("<Shift-MouseWheel>", "<Shift-Button-4>", "<Shift-Button-5>"):
+            self.text.bind(seq, self.on_hscroll)
+        self.apply_wrap()
+
+        sw_sz = self.s(24)
+        pal_pad = self.s(8)
+        pal_w = pal_pad * 2 + (len(PALETTE) + 1) * (sw_sz + self.s(2)) - self.s(2)
+        pal_h = sw_sz + pal_pad * 2
+        self.palette = tk.Canvas(f, width=pal_w, height=pal_h, bg=PANEL, highlightthickness=0, bd=0)
+        self._pal_geom = (pal_w, pal_h, pal_pad, sw_sz)
+        self._render_palette()
+
+    def _render_dot(self):
+        ds = self.s(16)
+        self.dot.delete("all")
+        if HAS_PIL:
+            img = self.aa.circle(ds, self.s(11), self.dot_color, PANEL)
+            self.dot.create_image(ds / 2, ds / 2, anchor="center", image=img)
+            self.dot._img_ref = img
+        else:
+            self.dot.create_oval(self.s(2), self.s(2), ds - self.s(2), ds - self.s(2),
+                                 fill=self.dot_color, outline="")
+
+    def _render_palette(self):
+        pal_w, pal_h, pal_pad, sw_sz = self._pal_geom
+        cv = self.palette
+        cv.delete("all")
+        if HAS_PIL:
+            bg = self.aa.rounded_rect(pal_w, pal_h, self.s(10), CHIP, BORDER, 1,
+                                      outer_bg=PANEL, is_win_key=False)
+            cv.create_image(0, 0, anchor="nw", image=bg)
+            cv._bg_ref = bg
+        else:
+            round_rect(cv, 1, 1, pal_w - 1, pal_h - 1, self.s(10), fill=CHIP, outline=BORDER)
+
+        cur_col = normalize_hex(self.note["color"], "") if self.note else ""
+        cv._refs = []
+        lx = pal_pad
+        for c in PALETTE:
+            selected = normalize_hex(c, "") == cur_col
+            if HAS_PIL:
+                im = self.aa.circle(sw_sz, self.s(18), c, CHIP,
+                                    outline=FG if selected else None,
+                                    outline_w=self.s(2) if selected else 0)
+                item = cv.create_image(lx + sw_sz / 2, pal_h / 2, anchor="center", image=im)
+                cv._refs.append(im)
+            else:
+                item = cv.create_oval(lx + self.s(3), pal_pad + self.s(3),
+                                      lx + sw_sz - self.s(3), pal_pad + sw_sz - self.s(3),
+                                      fill=c, outline=FG if selected else "", width=2)
+            cv.tag_bind(item, "<Button-1>", lambda _e, col=c: self.set_color(col))
+            cv.tag_bind(item, "<Enter>", lambda _e: cv.config(cursor="hand2"))
+            cv.tag_bind(item, "<Leave>", lambda _e: cv.config(cursor=""))
+            lx += sw_sz + self.s(2)
+
+        if HAS_PIL:
+            im = self.aa.icon("plus", self.s(14), FG, CHIP)
+            plus_it = cv.create_image(lx + sw_sz / 2, pal_h / 2, anchor="center", image=im)
+            cv._refs.append(im)
+        else:
+            plus_it = cv.create_text(lx + sw_sz / 2, pal_h / 2, text="＋",
+                                     fill=FG, font=self.px_font(12))
+        cv.tag_bind(plus_it, "<Button-1>", lambda _e: self.pick_custom())
+        cv.tag_bind(plus_it, "<Enter>", lambda _e: cv.config(cursor="hand2"))
+        cv.tag_bind(plus_it, "<Leave>", lambda _e: cv.config(cursor=""))
+
+    # ------------------------------------------------------------ notes
+    def visible(self):
+        return [n for n in self.notes if not n["archived"]]
+
+    def commit(self):
+        if self.note is not None:
+            try:
+                if hasattr(self, "text") and self.text.winfo_exists():
+                    self.note["text"] = self._serialize()
+                if hasattr(self, "title_var"):
+                    self.note["title"] = self.title_var.get()
+            except tk.TclError:
+                pass
+
+    def load_note(self, n):
+        self.note = n
+        col = safe_hex(n.get("color"), COLORS[0])
+        n["color"] = col
+        self.title_var.set(n["title"])
+        self._deserialize(n["text"])
+        self.text.edit_reset()
+        self.text.mark_set("insert", "end-1c")
+        self.dot_color = col
+        self._render_dot()
+        self.text.tag_configure("copybtn", foreground=col)
+        self.palette.place_forget()
+        self.draw_tabs()
+        self.after_edit(save=False)
+
+    def switch(self, n):
+        if n is not self.note:
+            self.commit()
+            self.load_note(n)
+            self.save()
+
+    def _shortcut_new_note(self, e=None):
+        return self._handle_key_shortcut(e, self.new_note, allow_shift=False)
+
+    def _shortcut_zoom_in(self, e=None):
+        return self._handle_key_shortcut(e, lambda: self.bump(10), allow_shift=True)
+
+    def _shortcut_zoom_out(self, e=None):
+        return self._handle_key_shortcut(e, lambda: self.bump(-10), allow_shift=False)
+
+    def _shortcut_zoom_reset(self, e=None):
+        return self._handle_key_shortcut(e, lambda: self.set_scale(1.0), allow_shift=False)
+
+    def _shortcut_table(self, e=None):
+        return self._handle_key_shortcut(e, self.insert_table, allow_shift=False)
+
+    def _shortcut_divider(self, e=None):
+        return self._handle_key_shortcut(e, self.insert_divider_line, allow_shift=False)
+
+    def _shortcut_win_ctrl_keypress(self, e):
+        """Layout-independent fallback (Thai keyboard etc.) using Windows VK codes."""
+        if not IS_WIN:
+            return None
+        if not self._widget_in_main_window(getattr(e, "widget", None)):
+            return None
+        ctrl, shift, alt, meta = self._event_mods(e)
+        if not ctrl or alt or meta:
+            return None
+        vk = getattr(e, "keycode", None)
+        if vk == VK_N and not shift:
+            return self._shortcut_new_note(e)
+        if vk in (VK_OEM_PLUS, VK_ADD):
+            return self._shortcut_zoom_in(e)
+        if vk in (VK_OEM_MINUS, VK_SUBTRACT) and not shift:
+            return self._shortcut_zoom_out(e)
+        if vk in (VK_0, VK_NUMPAD0) and not shift:
+            return self._shortcut_zoom_reset(e)
+        if vk == VK_T and not shift:
+            return self._shortcut_table(e)
+        if vk == VK_L and not shift:
+            return self._shortcut_divider(e)
+        if vk == VK_V and not shift:
+            keysym = (getattr(e, "keysym", "") or "").lower()
+            if keysym == "v":
+                return None  # English layout: Tk handles <<Paste>> itself
+            try:
+                e.widget.event_generate("<<Paste>>")
+            except tk.TclError:
+                pass
+            return "break"
+        return None
+
+    def new_note(self):
+        self._focus_from_hover = False
+        self.reset_delete()
+        self.commit()
+        n = make_note(f"Note {len(self.notes) + 1}", COLORS[len(self.notes) % len(COLORS)])
+        self.notes.append(n)
+        self.load_note(n)
+        if self.target != self.shown_x():
+            self.slide_to(self.shown_x(), focus_on_open=False)
+        self.root.focus_force()
+        self.text.focus_set()
+        self.save()
+
+    def archive(self):
+        if self.note is None or self.note.get("archived"):
+            return
+        self.reset_delete()
+        self.commit()
+        if not self.note.get("text", "").strip():
+            self.show_toast("Cannot archive empty note")
+            return
+        vis_before = self.visible()
+        old_idx = next((i for i, n in enumerate(vis_before) if n is self.note), 0)
+        self.note["archived"] = True
+        self.note = None
+        created = self.pick_next(old_idx=old_idx, focus_new=True)
+        self.show_toast("Archived • New note" if created else "Archived")
+
+    def restore(self, n):
+        self.commit()
+        n["archived"] = False
+        self.load_note(n)
+        self.save()
+
+    def delete_note(self):
+        if not self.confirm:
+            self.confirm = True
+            self.del_btn._set(label="Sure?", icon="check", fg=RED, hover_fg=RED)
+            self._cancel_job("_delete_job")
+            self._delete_job = self.root.after(2500, self.reset_delete)
+            return
+        self.reset_delete()
+        self.notes.remove(self.note)
+        self.note = None
+        self.pick_next()
+
+    def reset_delete(self):
+        self._cancel_job("_delete_job")
+        self.confirm = False
+        try:
+            self.del_btn._set(label="Delete", icon="trash", fg=MUTED, hover_fg=RED)
+        except tk.TclError:
+            pass
+
+    def pick_next(self, old_idx=None, focus_new=False):
+        vis = self.visible()
+        created = False
+        if not vis:
+            n = make_note(f"Note {len(self.notes) + 1}", COLORS[len(self.notes) % len(COLORS)])
+            self.notes.append(n)
+            target = n
+            created = True
+        elif old_idx is not None:
+            target = vis[old_idx] if old_idx < len(vis) else vis[-1]
+        else:
+            target = vis[-1]
+        self.load_note(target)
+        if created and focus_new:
+            self.root.focus_force()
+            self.text.focus_set()
+        self.save()
+        return created
+
+    # ------------------------------------------------------------ save / load rich content
+    def _tables(self):
+        out = []
+        try:
+            names = self.text.window_names()
+        except tk.TclError:
+            return out
+        for nm in names:
+            try:
+                w = self.text.nametowidget(str(nm))
+            except Exception:
+                continue
+            if isinstance(w, NoteTable):
+                out.append(w)
+        return out
+
+    def _serialize(self):
+        t = self.text
+        out = []
+        for key, value, _idx in t.dump("1.0", "end-1c", text=True, image=True, window=True):
+            if key == "text":
+                out.append(value)
+            elif key == "image":
+                name = str(value).split("#")[0]
+                if name == "hr" or name.startswith("img:"):
+                    out.append(f"[[{name}]]")
+            elif key == "window":
+                try:
+                    w = t.nametowidget(str(value))
+                except Exception:
+                    continue
+                if isinstance(w, NoteTable):
+                    out.append(f"[[table:{w.encode()}]]")
+        return "".join(out)
+
+    def _deserialize(self, content):
+        t = self.text
+        old = self._tables()
+        t.delete("1.0", "end")
+        for w in old:
+            try:
+                w.destroy()
+            except tk.TclError:
+                pass
+        self._note_img_refs = []
+        pos = 0
+        for m in TOKEN_RE.finditer(content):
+            t.insert("end", content[pos:m.start()])
+            tok = m.group(1)
+            if tok == "hr":
+                self._insert_divider("end")
+            elif tok.startswith("img:"):
+                self._insert_image(tok[4:], "end")
+            else:
+                try:
+                    self._insert_table(NoteTable.decode(tok[6:]), "end")
+                except Exception:
+                    t.insert("end", m.group(0))
+            pos = m.end()
+        t.insert("end", content[pos:])
+
+    # ------------------------------------------------------------ insert image / divider / table
+    def _keep(self, photo):
+        self._note_img_refs.append(photo)
+
+    def _content_width(self):
+        return max(self.s(60), PW - 2 * self.s(6) - 2 * self.s(14) - self.s(10))
+
+    def _insert_image(self, fname, index="insert"):
+        t = self.text
+        path = os.path.join(IMG_DIR, fname)
+        if not HAS_PIL or not os.path.exists(path):
+            t.insert(index, f"[[img:{fname}]]")
+            return
+        try:
+            img = Image.open(path)
+            img.load()
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGBA")
+            max_w = self._content_width()
+            if img.width > max_w:
+                new_h = max(1, int(img.height * max_w / img.width))
+                img = img.resize((max_w, new_h), _LANCZOS)
+            photo = ImageTk.PhotoImage(img, master=self.root)
+        except Exception:
+            t.insert(index, f"[[img:{fname}]]")
+            return
+        self._keep(photo)
+        t.image_create(index, image=photo, name=f"img:{fname}", pady=self.s(3))
+
+    def _insert_divider(self, index="insert"):
+        w = self._content_width()
+        h = self.s(13)
+        th = max(1, self.s(1))
+        y0 = (h - th) // 2
+        img = tk.PhotoImage(master=self.root, width=w, height=h)
+        img.put(DIVIDER_COLOR, to=(0, y0, w, y0 + th))
+        self._keep(img)
+        self.text.image_create(index, image=img, name="hr")
+
+    def _insert_table(self, data=None, index="insert"):
+        tbl = NoteTable(self, data)
+        self.text.window_create(index, window=tbl, pady=self.s(3))
+        return tbl
+
+    @staticmethod
+    def _table_of(widget):
+        w = widget
+        while w is not None:
+            if isinstance(w, NoteTable):
+                return w
+            w = getattr(w, "master", None)
+        return None
+
+    def _prep_editor(self):
+        self._focus_from_hover = False
+        try:
+            self.root.focus_force()
+            self.text.focus_set()
+        except tk.TclError:
+            pass
+
+    def _prep_insert(self):
+        """Focus the editor; if the user is inside a table, move the cursor below it."""
+        try:
+            fw = self.root.focus_displayof()
+        except tk.TclError:
+            fw = None
+        tbl = self._table_of(fw)
+        if tbl is not None:
+            try:
+                idx = self.text.index(str(tbl))
+                self.text.mark_set("insert", f"{idx} lineend")
+            except tk.TclError:
+                pass
+        self._prep_editor()
+
+    def _block_insert(self, inserter):
+        t = self.text
+        try:
+            t.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        t.edit_separator()
+        if t.compare("insert", "!=", "insert linestart"):
+            t.insert("insert", "\n")
+        result = inserter()
+        t.insert("insert", "\n")
+        t.edit_separator()
+        t.see("insert")
+        self.after_edit()
+        return result
+
+    def _report_error(self, what, exc):
+        traceback.print_exc()
+        try:
+            self.show_toast(f"{what} error: {type(exc).__name__}")
+        except Exception:
+            pass
+
+    def insert_table(self):
+        try:
+            self._prep_insert()
+            tbl = self._block_insert(lambda: self._insert_table(None, "insert"))
+            self.root.after_idle(lambda: tbl.focus_cell(0, 0))
+        except Exception as exc:
+            self._report_error("Table", exc)
+
+    def insert_divider_line(self):
+        try:
+            self._prep_insert()
+            self._block_insert(lambda: self._insert_divider("insert"))
+        except Exception as exc:
+            self._report_error("Line", exc)
+
+    def _store_image(self, img):
+        os.makedirs(IMG_DIR, exist_ok=True)
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA")
+        fname = f"{uuid.uuid4().hex}.png"
+        img.save(os.path.join(IMG_DIR, fname), "PNG")
+        return fname
+
+    def _store_image_files(self, paths):
+        names = []
+        for f in paths or ():
+            if not isinstance(f, str) or not f.lower().endswith(IMG_EXTS):
+                continue
+            try:
+                with Image.open(f) as im:
+                    im.load()
+                    names.append(self._store_image(im.copy()))
+            except Exception:
+                continue
+        return names
+
+    def _grab_clipboard_images(self):
+        if not HAS_PIL or ImageGrab is None:
+            return []
+        try:
+            data = ImageGrab.grabclipboard()
+        except Exception:
+            return []
+        if isinstance(data, Image.Image):
+            try:
+                return [self._store_image(data)]
+            except Exception:
+                return []
+        if isinstance(data, (list, tuple)):
+            return self._store_image_files(data)
+        return []
+
+    def _insert_image_names(self, names):
+        for fname in names:
+            self._block_insert(lambda f=fname: self._insert_image(f, "insert"))
+
+    def _paste_image(self):
+        names = self._grab_clipboard_images()
+        if not names:
+            return False
+        self._insert_image_names(names)
+        return True
+
+    def insert_image_cmd(self):
+        """Toolbar / menu: paste image from clipboard, or pick image files."""
+        if not HAS_PIL:
+            self.show_toast("ต้องติดตั้ง Pillow ก่อน")
+            return
+        try:
+            self._prep_insert()
+            if self._paste_image():
+                return
+            self.push_busy()
+            try:
+                paths = filedialog.askopenfilenames(
+                    parent=self.root, title="เลือกรูป",
+                    filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
+                               ("All files", "*.*")],
+                )
+            finally:
+                self.pop_busy()
+            names = self._store_image_files(list(paths) if paths else [])
+            if not names:
+                return
+            self._prep_editor()
+            self._insert_image_names(names)
+        except Exception as exc:
+            self._report_error("Image", exc)
+
+    def _on_paste_event(self, _e=None):
+        try:
+            return "break" if self._paste_image() else None
+        except Exception as exc:
+            self._report_error("Paste", exc)
+            return None
+
+    # ------------------------------------------------------------ calculator
+    def _on_text_key(self, e):
+        if getattr(e, "char", "") == "=":
+            self.text.after_idle(self._calc_in_text)
+        return None
+
+    def _calc_in_text(self):
+        t = self.text
+        try:
+            before = t.get("insert linestart", "insert")
+        except tk.TclError:
+            return
+        if not before.endswith("="):
+            return
+        res = calc_tail(before[:-1])
+        if res is None:
+            return
+        t.edit_separator()
+        t.insert("insert", " " + res)
+        t.edit_separator()
+        self.after_edit()
+
+    def calc_button(self):
+        """'= Calc' button: calculate the current line or current table cell."""
+        try:
+            fw = self.root.focus_displayof()
+        except tk.TclError:
+            fw = None
+        tbl = self._table_of(fw)
+        if tbl is not None and isinstance(fw, tk.Entry):
+            s = fw.get().rstrip()
+            expr = s[:-1] if s.endswith("=") else s
+            res = calc_tail(expr)
+            if res is None:
+                self.show_toast("ไม่พบสมการในช่องนี้")
+                return
+            fw.delete(0, "end")
+            fw.insert(0, f"{expr.rstrip()}= {res}")
+            tbl._changed()
+            return
+        self._prep_editor()
+        t = self.text
+        line = t.get("insert linestart", "insert lineend")
+        s = line.rstrip()
+        expr = s[:-1] if s.endswith("=") else s
+        res = calc_tail(expr)
+        if res is None:
+            self.show_toast("ไม่พบสมการในบรรทัดนี้")
+            return
+        t.edit_separator()
+        t.mark_set("insert", "insert lineend")
+        trail = len(line) - len(s)
+        if trail:
+            t.delete(f"insert-{trail}c", "insert")
+        t.insert("insert", (" " if s.endswith("=") else "= ") + res)
+        t.edit_separator()
+        self.after_edit()
+
+    # ------------------------------------------------------------ colour
+    def toggle_palette(self):
+        if self.palette.winfo_ismapped():
+            self.palette.place_forget()
+            return
+        self._render_palette()
+        self.palette.place(x=self.s(10), y=self.s(42))
+        self.palette.tk.call("raise", self.palette._w)
+
+    def tab_color(self, n):
+        self.switch(n)
+        self.palette.place_forget()
+        self.toggle_palette()
+
+    def set_color(self, c):
+        if self.note is None:
+            return
+        norm = normalize_hex(c, COLORS[0])
+        safe = safe_hex(norm, COLORS[0])
+        self.note["color"] = safe
+        self.dot_color = safe
+        self._render_dot()
+        self.text.tag_configure("copybtn", foreground=safe)
+        self.palette.place_forget()
+        self.draw_tabs()
+        if IS_WIN and norm == KEY.lower() and safe != norm:
+            self.show_toast(f"Adjusted {norm} → {safe}")
+        self.save()
+
+    def pick_custom(self):
+        if self.note is None:
+            return
+        self.push_busy()
+        try:
+            _, hexc = colorchooser.askcolor(color=safe_hex(self.note.get("color"), COLORS[0]),
+                                            parent=self.root, title="Note color")
+        finally:
+            self.pop_busy()
+        if hexc:
+            self.set_color(hexc)
+
+    # ------------------------------------------------------------ horizontal scroll
+    def apply_wrap(self):
+        if self.wrap:
+            self.hscroll.pack_forget()
+            self.text.config(wrap="word")
+            self.text.xview_moveto(0)
+        else:
+            self.text.config(wrap="none")
+            self.hscroll.pack(side="bottom", fill="x", before=self.text)
+
+    def toggle_wrap(self):
+        self.wrap = not self.wrap
+        self.apply_wrap()
+        self.show_toast("Wrap on" if self.wrap else "Wrap off: scroll sideways")
+        self.save()
+
+    def on_hscroll(self, e):
+        if not self._widget_in_main_window(getattr(e, "widget", None)):
+            return None
+        ctrl, shift, alt, meta = self._event_mods(e)
+        if not shift or ctrl or alt or meta:
+            return None
+        if self._dedup_wheel_event(e):
+            return "break"
+        if not self._can_use_wheel_shortcut() or self.wrap:
+            return "break"
+        num = getattr(e, "num", 0)
+        delta = getattr(e, "delta", 0)
+        if num == 4:
+            d = -1
+        elif num == 5:
+            d = 1
+        elif delta > 0:
+            d = -1
+        elif delta < 0:
+            d = 1
+        else:
+            return "break"
+        self.text.xview_scroll(d * 4, "units")
+        return "break"
+
+    # ------------------------------------------------------------ tabs & tuned "+" button
+    def draw_tabs(self):
+        cv = self.cv
+        cv.delete("tabs")
+        self._tab_img_refs = []
+        left = self.side == "left"
+        x0 = PW + GAP if left else 0
+        y = self.tab_y0()
+        act_w = max(6, round(TABW * 0.89))
+        idle_w = max(4, round(TABW * 0.56))
+        rad = max(3, TABW // 5)
+        tab_gap = max(3, int(round(6 * self.dpi_scale)))
+
+        vis = self.visible()
+        for n in vis:
+            active = n is self.note
+            w = act_w if active else idle_w
+            col = safe_hex(n["color"], COLORS[0]) if active else safe_hex(blend(n["color"], PANEL, 0.5), PANEL)
+            xa = x0 if left else x0 + TABW - w
+            if HAS_PIL:
+                img = self.aa.rounded_rect(
+                    w, TAB_H, rad, col, None, 0,
+                    outer_bg=None if IS_MAC else col, is_win_key=IS_WIN,
+                )
+                item = cv.create_image(xa, y, anchor="nw", image=img, tags="tabs")
+                self._tab_img_refs.append(img)
+            else:
+                item = round_rect(cv, xa, y, xa + w, y + TAB_H, rad,
+                                  fill=col, outline="", tags="tabs")
+            cv.tag_bind(item, "<ButtonPress-1>", lambda e, n=n: self.tab_press(e, n))
+            cv.tag_bind(item, "<B1-Motion>", self.tab_motion)
+            cv.tag_bind(item, "<ButtonRelease-1>", self.tab_release)
+            for seq in ("<Button-3>", "<Button-2>"):
+                cv.tag_bind(item, seq, lambda _e, n=n: self.tab_color(n))
+            cv.tag_bind(item, "<Enter>", lambda _e: cv.config(cursor="hand2"))
+            cv.tag_bind(item, "<Leave>", lambda _e: cv.config(cursor=""))
+            y += TAB_H + tab_gap
+
+        tabs_bottom = (y - tab_gap) if vis else None
+
+        y += max(2, int(round(4 * self.dpi_scale)))
+        pad, btn_size, sq_r, lw, arm = plus_metrics(TABW, self.tab_scale, self.dpi_scale)
+        bx, by = x0 + pad, y + pad
+        bdr_w = max(1, int(round(1 * self.dpi_scale)))
+        plus_state = "normal" if (self._plus_visible or not vis) else "hidden"
+        self._plus_hovered = False
+
+        if HAS_PIL:
+            img_norm = self.aa.plus_button(
+                btn_size, sq_r, PANEL, BORDER, bdr_w, FG, lw, arm,
+                outer_bg=None if IS_MAC else PANEL, is_win_key=IS_WIN,
+            )
+            img_hov = self.aa.plus_button(
+                btn_size, sq_r, CHIP_HOVER, FG, bdr_w, FG, lw, arm,
+                outer_bg=None if IS_MAC else CHIP_HOVER, is_win_key=IS_WIN,
+            )
+            self._plus_img_refs = {"norm": img_norm, "hov": img_hov}
+            btn = cv.create_image(bx, by, anchor="nw", image=img_norm,
+                                  tags=("tabs", "plus"), state=plus_state)
+
+            def hover(on):
+                self._plus_hovered = bool(on)
+                cv.config(cursor="hand2" if on else "")
+                cv.itemconfig(btn, image=img_hov if on else img_norm)
+
+            def reset_plus():
+                if self._plus_hovered:
+                    self._plus_hovered = False
+                    cv.config(cursor="")
+                cv.itemconfig(btn, image=img_norm)
+
+            plus_items = [btn]
+        else:
+            cx, cy = bx + btn_size / 2.0, by + btn_size / 2.0
+            btn = round_rect(cv, bx, by, bx + btn_size, by + btn_size, sq_r,
+                             fill=PANEL, outline=BORDER, width=bdr_w,
+                             tags=("tabs", "plus"), state=plus_state)
+            h = cv.create_line(cx - arm, cy, cx + arm, cy, fill=FG, width=lw,
+                               capstyle="round", tags=("tabs", "plus"), state=plus_state)
+            v = cv.create_line(cx, cy - arm, cx, cy + arm, fill=FG, width=lw,
+                               capstyle="round", tags=("tabs", "plus"), state=plus_state)
+
+            def hover(on):
+                self._plus_hovered = bool(on)
+                cv.config(cursor="hand2" if on else "")
+                cv.itemconfig(btn, fill=CHIP_HOVER if on else PANEL,
+                              outline=FG if on else BORDER)
+
+            def reset_plus():
+                if self._plus_hovered:
+                    self._plus_hovered = False
+                    cv.config(cursor="")
+                cv.itemconfig(btn, fill=PANEL, outline=BORDER)
+
+            plus_items = [btn, h, v]
+
+        self._reset_plus_cb = reset_plus
+        for it in plus_items:
+            cv.tag_bind(it, "<Button-1>", lambda _e: self.new_note())
+            for seq in ("<Button-3>", "<Button-2>"):
+                cv.tag_bind(it, seq, lambda e: (self.tab_size_popup(getattr(e, "serial", None)), "break")[1])
+            cv.tag_bind(it, "<Enter>", lambda _e: hover(True))
+            cv.tag_bind(it, "<Leave>", lambda _e: hover(False))
+
+        self.tab_end = tabs_bottom if tabs_bottom is not None else (by + btn_size)
+
+    def _set_plus_visible(self, visible):
+        visible = bool(visible)
+        self._plus_visible = visible
+        show = visible or not self.visible()
+        try:
+            self.cv.itemconfig("plus", state="normal" if show else "hidden")
+            if not show and self._reset_plus_cb is not None:
+                self._reset_plus_cb()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------ editing features
+    def after_edit(self, _=None, save=True):
+        t = self.text
+        has_embeds = False
+        try:
+            has_embeds = bool(t.image_names() or t.window_names())
+        except tk.TclError:
+            pass
+        if t.get("1.0", "end-1c") or has_embeds:
+            self.placeholder.place_forget()
+        else:
+            self.placeholder.place(x=self.s(14), y=self.s(12))
+        for tag in ("done", "box", "copybtn", "calc"):
+            t.tag_remove(tag, "1.0", "end")
+        last = int(t.index("end-1c").split(".")[0])
+        for i in range(1, last + 1):
+            c = t.get(f"{i}.0", f"{i}.1")
+            if c in ("☐", "☑"):
+                t.tag_add("box", f"{i}.0", f"{i}.1")
+                if c == "☑":
+                    t.tag_add("done", f"{i}.2", f"{i}.end")
+            elif c == "⧉":
+                t.tag_add("copybtn", f"{i}.0", f"{i}.1")
+            line = t.get(f"{i}.0", f"{i}.end")
+            if "=" in line:
+                for m in CALC_RESULT_RE.finditer(line):
+                    t.tag_add("calc", f"{i}.{m.start(1)}", f"{i}.{m.end(1)}")
+        if save:
+            self.schedule_save()
+
+    def add_task(self):
+        self._focus_from_hover = False
+        t = self.text
+        self.root.focus_force()
+        t.focus_set()
+        start = t.index("insert linestart")
+        if not t.get(start, "insert lineend").startswith(("☐ ", "☑ ")):
+            t.insert(start, "☐ ")
+        t.mark_set("insert", "insert lineend")
+        self.after_edit()
+
+    def on_click(self, e):
+        self._focus_from_hover = False
+        self.root.focus_force()
+        t = self.text
+        idx = t.index(f"@{e.x},{e.y}")
+        for off in ("", "-1c"):
+            i = t.index(f"{idx}{off}")
+            ch = t.get(i)
+            box = t.bbox(i)
+            if (ch in ("☐", "☑", "⧉") and i.endswith(".0") and box
+                    and box[0] <= e.x <= box[0] + box[2] + self.s(4)):
+                if ch == "⧉":
+                    self.copy_line_text(i)
+                else:
+                    t.delete(i)
+                    t.insert(i, "☑" if ch == "☐" else "☐")
+                    self.after_edit()
+                return "break"
+
+    def on_return(self, e):
+        if not self._can_use_editor_shortcut():
+            return "break" if not self.is_slide_open() else None
+        ctrl, shift, alt, meta = self._event_mods(e)
+        if ctrl or shift or alt or meta:
+            return None
+        t = self.text
+        line = t.get("insert linestart", "insert lineend")
+        for mark in ("☐", "☑", "⧉"):
+            if line.startswith(mark + " "):
+                if line.strip() == mark:
+                    t.delete("insert linestart", "insert lineend")
+                else:
+                    t.insert("insert", "\n" + ("⧉" if mark == "⧉" else "☐") + " ")
+                self.after_edit()
+                return "break"
+        return None
+
+    def cycle_font(self):
+        self.font_size = {11: 12, 12: 14, 13: 14, 14: 16, 15: 16}.get(self.font_size, 12)
+        self.text.config(font=self.text_font())
+        for tbl in self._tables():
+            tbl.refresh_font()
+        self.show_toast(f"Font: {self.font_size} pt")
+        self.schedule_save()
+
+    def popup_items(self, items, anchor=None, tag=None, open_serial=None):
+        if self.active_menu is not None:
+            if tag is not None and self.active_menu.tag == tag:
+                self.active_menu.close()
+                return
+            self.active_menu.close()
+        x = self.root.winfo_pointerx()
+        y = self.root.winfo_pointery()
+        align_right_x = None
+        if anchor is not None:
+            try:
+                anchor.update_idletasks()
+                ax, ay = anchor.winfo_rootx(), anchor.winfo_rooty()
+                aw, ah = anchor.winfo_width(), anchor.winfo_height()
+                if aw > 1 and ah > 1:
+                    align_right_x = ax + aw
+                    x = ax
+                    y = ay + ah + self.s(2)
+            except Exception:
+                pass
+        menu = DarkPopupMenu(self, items, tag=tag, open_serial=open_serial)
+        menu.show(x, y, align_right_x=align_right_x)
+
+    def show_toast(self, msg):
+        self._cancel_job("toast_job")
+        if not self._alive():
+            return
+        f = self.px_font(10)
+        fm = tkfont.Font(font=f)
+        tw = fm.measure(msg) + self.s(24)
+        th = self.s(28)
+        cv = self.toast
+        cv.config(width=tw, height=th)
+        cv.delete("all")
+        if HAS_PIL:
+            img = self.aa.rounded_rect(tw, th, th / 2.0, TOAST_BG, BORDER, 1,
+                                       outer_bg=PANEL, is_win_key=False)
+            cv.create_image(0, 0, anchor="nw", image=img)
+            cv._bg_ref = img
+        else:
+            round_rect(cv, 1, 1, tw - 1, th - 1, th / 2.0, fill=TOAST_BG, outline=BORDER)
+        cv.create_text(tw / 2, th / 2, anchor="center", text=msg, fill=FG, font=f)
+        cv.place(relx=0.5, rely=0.86, anchor="s")
+        cv.tk.call("raise", cv._w)
+        self.toast_job = self.root.after(2600, self.hide_toast)
+
+    def hide_toast(self):
+        self.toast_job = None
+        try:
+            self.toast.place_forget()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------ copy
+    def to_clipboard(self, s, msg):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(s)
+        self.root.update()
+        self.show_toast(msg)
+
+    def add_copy(self):
+        self._focus_from_hover = False
+        t = self.text
+        self.root.focus_force()
+        t.focus_set()
+        start = t.index("insert linestart")
+        line = t.get(start, "insert lineend")
+        if line.startswith("⧉ "):
+            t.delete(start, f"{start}+2c")
+        elif line.startswith(("☐ ", "☑ ")):
+            t.delete(start, f"{start}+2c")
+            t.insert(start, "⧉ ")
+        else:
+            t.insert(start, "⧉ ")
+        t.mark_set("insert", "insert lineend")
+        self.after_edit()
+
+    def copy_line_text(self, i):
+        line = i.split(".")[0]
+        s = self.text.get(f"{line}.2", f"{line}.end").strip()
+        if s:
+            self.to_clipboard(s, "Copied ✓")
+        else:
+            self.show_toast("Nothing to copy")
+
+    # ------------------------------------------------------------ dark dialogs
+    def small_dialog(self, title, w=290, h=155):
+        dw, dh = self.s(w), self.s(h)
+        mx, my, mw, mh = self.mon
+        d = tk.Toplevel(self.root)
+        d.title(title)
+        d.attributes("-topmost", True)
+        d.configure(bg=PANEL)
+        d.resizable(False, False)
+        d.geometry(f"{dw}x{dh}+{mx + (mw - dw) // 2}+{my + (mh - dh) // 2}")
+        set_win_dark_titlebar(d)
+        body = tk.Frame(d, bg=PANEL, padx=self.s(14), pady=self.s(6))
+        body.pack(fill="both", expand=True)
+        self.push_busy()
+        closed = {"done": False}
+
+        def close():
+            if closed["done"]:
+                return
+            closed["done"] = True
+            self.pop_busy()
+            try:
+                d.destroy()
+            except Exception:
+                pass
+
+        d.protocol("WM_DELETE_WINDOW", close)
+        d.bind("<Escape>", lambda _e: close())
+        return d, body, close
+
+    def dialog_buttons(self, parent, specs):
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(pady=(self.s(14), self.s(6)))
+        for idx, (label, cmd, primary) in enumerate(specs):
+            b = self.make_rounded_btn(row, label, cmd, primary=primary)
+            b.pack(side="left", padx=(self.s(8) if idx > 0 else 0, 0))
+
+    def reminder_dialog(self):
+        d, body, close = self.small_dialog("Reminder")
+        tk.Label(body, text="Remind me in (minutes):", bg=PANEL, fg=FG,
+                 font=self.px_font(10)).pack(pady=(self.s(12), self.s(8)))
+        var = tk.StringVar(value="10")
+        e = self.dark_entry(body, var, width=9)
+        e.pack()
+        e.focus_set()
+        e.select_range(0, "end")
+
+        def ok(_=None):
+            try:
+                m = float(var.get().strip())
+            except ValueError:
+                return
+            if not math.isfinite(m) or m <= 0:
+                return
+            due = time.time() + m * 60.0
+            if not math.isfinite(due):
+                return
+            if self.note is None:
+                close()
+                return
+            self.note["reminders"].append(due)
+            self.save()
+            self.show_toast(f"Reminder set: {m:g} min")
+            close()
+
+        e.bind("<Return>", ok)
+        self.dialog_buttons(body, [("Cancel", close, False), ("Set", ok, True)])
+
+    def fire(self, n):
+        self.root.bell()
+        self.commit()
+        if not n["archived"]:
+            self.load_note(n)
+        d, body, close = self.small_dialog("Reminder", 310, 165)
+        plain = TOKEN_RE.sub("", n["text"])
+        first = next((l for l in plain.splitlines() if l.strip()), "")
+        tk.Label(body, text=n["title"] or "Note", bg=PANEL, fg=GOLD,
+                 font=self.px_font(12, "bold")).pack(pady=(self.s(14), self.s(4)))
+        tk.Label(body, text=first[:80] or "(empty note)", bg=PANEL, fg=FG,
+                 font=self.px_font(10), wraplength=self.s(265)).pack()
+        self.dialog_buttons(body, [("Dismiss", close, True)])
+
+    # ------------------------------------------------------------ menu & actions
+    def refresh_pin(self):
+        self.pin._set_state(active=self.pinned, filled=self.pinned)
+
+    def toggle_pin(self):
+        self.pinned = not self.pinned
+        self.refresh_pin()
+        self.save()
+
+    def set_opacity(self, v):
+        if not is_finite_num(v):
+            return
+        v = round(max(0.2, min(1.0, float(v))), 2)
+        self.opacity = v
+        self.root.attributes("-alpha", v)
+        self.save()
+
+    def flip_side(self):
+        self._cancel_job("_step_job")
+        self.animating = False
+        self.side = "right" if self.side == "left" else "left"
+        self.x = self.target = self.shown_x()
+        self._set_plus_visible(True)
+        self.layout()
+        self.apply_geometry()
+        self.save()
+
+    def shortcuts_dialog(self):
+        existing = self._shortcuts_win
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._shortcuts_win = None
+
+        mx, my, mw, mh = self.mon
+        dw = min(self.s(490), max(320, mw - 48))
+        dh = min(self.s(640), max(300, mh - 72))
+        d = tk.Toplevel(self.root)
+        d.title(f"Quick Notes {APP_VERSION} - เมนูตั้งค่าและคีย์ลัด")
+        d.attributes("-topmost", True)
+        d.configure(bg=PANEL)
+        d.resizable(True, True)
+        d.minsize(min(self.s(360), dw), min(self.s(280), dh))
+        d.geometry(f"{dw}x{dh}+{mx + (mw - dw) // 2}+{my + (mh - dh) // 2}")
+        set_win_dark_titlebar(d)
+        self._shortcuts_win = d
+        self.push_busy()
+        closed = {"done": False}
+
+        def close():
+            if closed["done"]:
+                return
+            closed["done"] = True
+            if self._shortcuts_win is d:
+                self._shortcuts_win = None
+            self.pop_busy()
+            try:
+                d.destroy()
+            except Exception:
+                pass
+
+        d.protocol("WM_DELETE_WINDOW", close)
+        d.bind("<Escape>", lambda _e: close())
+
+        hd = tk.Frame(d, bg=PANEL, padx=self.s(18), pady=self.s(14))
+        hd.pack(fill="x")
+        tk.Label(
+            hd, text=f"Quick Notes {APP_VERSION} - เมนูตั้งค่าและคีย์ลัด",
+            bg=PANEL, fg=GOLD, font=self.px_font(12, "bold"), anchor="w", justify="left",
+        ).pack(fill="x")
+        tk.Frame(d, bg=BORDER, height=1).pack(fill="x")
+
+        tk.Frame(d, bg=BORDER, height=1).pack(side="bottom", fill="x")
+        ft = tk.Frame(d, bg=PANEL, padx=self.s(18), pady=self.s(10))
+        ft.pack(side="bottom", fill="x")
+        self.make_rounded_btn(ft, "Close", close, primary=True).pack(side="right")
+
+        mid = tk.Frame(d, bg=PANEL)
+        mid.pack(fill="both", expand=True)
+        vscroll = ttk.Scrollbar(mid, orient="vertical", style="Dark.Vertical.TScrollbar")
+        vscroll.pack(side="right", fill="y", pady=self.s(6))
+        cv = tk.Canvas(mid, bg=PANEL, highlightthickness=0, bd=0, yscrollcommand=vscroll.set)
+        cv.pack(side="left", fill="both", expand=True)
+        vscroll.config(command=cv.yview)
+
+        inner = tk.Frame(cv, bg=PANEL, padx=self.s(16), pady=self.s(12))
+        win_id = cv.create_window((0, 0), window=inner, anchor="nw")
+
+        button_rows = [
+            ("Task", "ใส่ช่องติ๊ก ☐ หน้าบรรทัด คลิกที่ช่องเพื่อติ๊กว่าทำเสร็จแล้ว"),
+            ("Copy", "ใส่ปุ่ม ⧉ หน้าบรรทัด คลิกแล้วคัดลอกข้อความบรรทัดนั้น"),
+            ("Remind", "ตั้งเตือนความจำเป็นนาที"),
+            ("Aa", "เปลี่ยนขนาดตัวอักษร 12 / 14 / 16"),
+            ("Table (ใหม่)", "แทรกตาราง 3×3 ใต้ตารางมีปุ่ม + แถว / + คอลัมน์ / − แถว / − คอลัมน์ / ลบตาราง"),
+            ("Line (ใหม่)", "แทรกเส้นกั้นแนวนอน"),
+            ("Image (ใหม่)", "วางรูปจากคลิปบอร์ด ถ้าไม่มีรูปในคลิปบอร์ดจะเปิดหน้าต่างให้เลือกไฟล์รูป"),
+            ("= Calc (ใหม่)", "คิดเลขบรรทัดที่เคอร์เซอร์อยู่ หรือช่องตารางที่กำลังพิมพ์ โดยไม่ต้องพิมพ์ = (สะดวกตอนใช้แป้นภาษาไทย)"),
+        ]
+        menu_rows = [
+            ("Dock to left/right", "สลับฝั่งหน้าต่างซ้ายหรือขวาของหน้าจอ"),
+            ("Tab / note color", "เปิดจานสีเพื่อเปลี่ยนสีแท็บและโน้ต"),
+            ("Wrap text", "สลับโหมดการตัดคำยาว"),
+            ("Size (%)", "ปรับขนาดหน้าต่างย่อ/ขยายได้ตั้งแต่ 80% ถึง 200%"),
+            ("Tab bar size (%)", "ปรับขนาดแถบแท็บสีด้านข้าง"),
+            ("Opacity", "ปรับความโปร่งใสของหน้าต่าง (100%, 90%, 75%, 60%)"),
+            ("Archived notes", "กู้คืนโน้ตที่เก็บไว้ในคลัง"),
+            ("Insert", "แทรกตาราง, เส้นกั้น หรือรูปลงในโน้ต"),
+            ("Quit", "ปิดแอปพลิเคชัน"),
+        ]
+        shortcut_rows = [
+            ("Ctrl + N", "สร้างโน้ตใหม่"),
+            ("Ctrl + T", "แทรกตาราง 3×3 (ใช้ได้ทั้งในช่องพิมพ์ ช่องตาราง และช่องชื่อโน้ต ถ้ากดในตาราง ตารางใหม่จะไปอยู่ใต้ตารางเดิม)"),
+            ("Ctrl + L", "แทรกเส้นกั้นแนวนอน (ใช้ได้ทุกที่ในแผงเหมือน Ctrl + T)"),
+            ("Ctrl + V", "วางรูปจากคลิปบอร์ด (แคปหน้าจอ, copy รูปจากเว็บ หรือ copy ไฟล์รูปจาก Explorer) ถ้าเป็นข้อความจะวางตามปกติ ใช้ได้ทั้งแป้นไทยและอังกฤษ"),
+            ("พิมพ์ 1+1=", "คิดเลขอัตโนมัติ เช่น 1,500*3= ได้ 4,500 รองรับ + − * / × ÷ ^ ( ) ใช้ได้ทั้งในโน้ตและในช่องตาราง (ถ้าใช้แป้นไทย ให้กดปุ่ม = Calc แทน)"),
+            ("Tab / Shift+Tab / ↑ ↓ / Enter (ในตาราง)", "เลื่อนไปช่องขวา/ซ้าย/ขึ้น/ลง กด Enter ที่แถวสุดท้ายจะเพิ่มแถวใหม่ให้"),
+            ("Ctrl + บวก (หรือ Numpad บวก)", "ขยายขนาดหน้าต่างแอปขึ้น 10%"),
+            ("Ctrl + ลบ (หรือ Numpad ลบ)", "ลดขนาดหน้าต่างแอปลง 10%"),
+            ("Ctrl + 0 (หรือ Numpad 0)", "รีเซ็ตขนาดหน้าต่างกลับมาที่ 100%"),
+            ("Ctrl + หมุนลูกกลิ้งเมาส์", "ซูมขยายหรือย่อหน้าต่างด่วน (ใช้ได้ทันทีตอน hover)"),
+            ("Shift + หมุนลูกกลิ้งเมาส์", "เลื่อนซ้าย/ขวาเมื่อปิด Wrap text (ใช้ได้ทันทีตอน hover)"),
+            ("Enter (บนบรรทัด Task หรือ Copy)", "สร้างบรรทัดใหม่พร้อมสัญลักษณ์เดิมให้อัตโนมัติ"),
+            ("Ctrl + Z", "ยกเลิกการพิมพ์ล่าสุด รวมถึงผลคิดเลขที่ไม่ต้องการ (เช่นตอนพิมพ์วันที่ 22-12-26=)"),
+        ]
+
+        wrap_menu_labels = []
+        wrap_shortcut_labels = []
+        wrap_note_labels = []
+        row_div = "#2c2a37"
+        key_col_w = self.s(132)
+
+        def make_card(section_title, bottom_pad=0):
+            card = tk.Frame(inner, bg=MENU_BG, highlightbackground=BORDER,
+                            highlightthickness=1, bd=0)
+            card.pack(fill="x", pady=(0, bottom_pad))
+            tk.Label(
+                card, text=section_title, bg=MENU_BG, fg=GOLD,
+                font=self.px_font(10.5, "bold"), anchor="w", justify="left",
+                padx=self.s(14), pady=self.s(9),
+            ).pack(fill="x")
+            tk.Frame(card, bg=BORDER, height=1).pack(fill="x")
+            return card
+
+        def fill_two_col(card, rows):
+            for idx, (lbl, desc) in enumerate(rows):
+                if idx > 0:
+                    tk.Frame(card, bg=row_div, height=1).pack(fill="x", padx=self.s(14))
+                row = tk.Frame(card, bg=MENU_BG, padx=self.s(14), pady=self.s(7))
+                row.pack(fill="x")
+                row.columnconfigure(0, minsize=key_col_w)
+                row.columnconfigure(1, weight=1)
+                tk.Label(
+                    row, text=lbl, bg=MENU_BG, fg=FG,
+                    font=self.px_font(9.5, "bold"), anchor="nw", justify="left",
+                    wraplength=key_col_w - self.s(6),
+                ).grid(row=0, column=0, sticky="nw")
+                d_lbl = tk.Label(
+                    row, text=desc, bg=MENU_BG, fg="#cfcce0",
+                    font=self.px_font(9.5), anchor="nw", justify="left",
+                )
+                d_lbl.grid(row=0, column=1, sticky="new", padx=(self.s(8), 0))
+                wrap_menu_labels.append(d_lbl)
+
+        card_btn = make_card("ปุ่มบนหน้าโน้ต", bottom_pad=self.s(12))
+        fill_two_col(card_btn, button_rows)
+
+        card_menu = make_card("เมนูตั้งค่า (⚙)", bottom_pad=self.s(12))
+        fill_two_col(card_menu, menu_rows)
+
+        card_sc = make_card("คีย์ลัด (Keyboard Shortcuts)", bottom_pad=0)
+        note_box = tk.Frame(card_sc, bg=CHIP, highlightbackground="#4a3b3f",
+                            highlightthickness=1, bd=0, padx=self.s(12), pady=self.s(8))
+        note_box.pack(fill="x", padx=self.s(14), pady=(self.s(10), self.s(4)))
+        n_title = tk.Label(
+            note_box, text="คลิกในแผงก่อน 1 ครั้ง (ป้องกัน Taskbar กระพริบแดง)",
+            bg=CHIP, fg=GOLD, font=self.px_font(9.5, "bold"),
+            anchor="nw", justify="left",
+        )
+        n_title.pack(fill="x")
+        n_body = tk.Label(
+            note_box,
+            text=(
+                "ถ้าแผงเปิดขึ้นมาเพราะเอาเมาส์ไปชี้ คีย์ลัดคีย์บอร์ดทั้งหมด "
+                "(Ctrl+N, Ctrl+T, Ctrl+L, Ctrl+V, Ctrl++, Ctrl+-, Ctrl+0) จะยังไม่ทำงาน "
+                "ต้องคลิกในแผงก่อน 1 ครั้ง ส่วนปุ่มบนหน้าโน้ต, Ctrl+Wheel และ Shift+Wheel "
+                "ใช้ได้ทันที"
+            ),
+            bg=CHIP, fg="#cfcce0", font=self.px_font(9.2),
+            anchor="nw", justify="left",
+        )
+        n_body.pack(fill="x", pady=(self.s(3), 0))
+        wrap_note_labels.extend((n_title, n_body))
+        for idx, (key, desc) in enumerate(shortcut_rows):
+            if idx > 0:
+                tk.Frame(card_sc, bg=row_div, height=1).pack(fill="x", padx=self.s(14))
+            row = tk.Frame(card_sc, bg=MENU_BG, padx=self.s(14), pady=self.s(8))
+            row.pack(fill="x")
+            badge = tk.Frame(row, bg=CHIP, highlightbackground="#3e3b4d",
+                             highlightthickness=1, bd=0)
+            badge.pack(anchor="w")
+            k_lbl = tk.Label(
+                badge, text=key, bg=CHIP, fg=GOLD,
+                font=self.px_font(9.5, "bold"), padx=self.s(8), pady=self.s(2),
+                justify="left",
+            )
+            k_lbl.pack()
+            d_lbl = tk.Label(
+                row, text=desc, bg=MENU_BG, fg="#cfcce0",
+                font=self.px_font(9.5), anchor="nw", justify="left",
+            )
+            d_lbl.pack(fill="x", pady=(self.s(4), 0))
+            wrap_shortcut_labels.append((k_lbl, d_lbl))
+
+        def sync_layout(_e=None):
+            w = cv.winfo_width()
+            if w <= 1:
+                return
+            cv.itemconfigure(win_id, width=w)
+            menu_wrap = max(self.s(120), w - self.s(32) - self.s(28) - key_col_w - self.s(10))
+            for lbl in wrap_menu_labels:
+                lbl.config(wraplength=menu_wrap)
+            sc_wrap = max(self.s(160), w - self.s(32) - self.s(28) - self.s(6))
+            note_wrap = max(self.s(140), sc_wrap - self.s(24))
+            for lbl in wrap_note_labels:
+                lbl.config(wraplength=note_wrap)
+            for k_lbl, d_lbl in wrap_shortcut_labels:
+                k_lbl.config(wraplength=max(self.s(140), sc_wrap - self.s(18)))
+                d_lbl.config(wraplength=sc_wrap)
+            cv.configure(scrollregion=cv.bbox("all"))
+
+        inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", sync_layout)
+
+        def on_wheel(e):
+            if closed["done"]:
+                return "break"
+            if cv.yview() == (0.0, 1.0):
+                return "break"
+            num = getattr(e, "num", 0)
+            delta = getattr(e, "delta", 0)
+            if num == 4:
+                step = -2
+            elif num == 5:
+                step = 2
+            elif delta > 0:
+                step = -2
+            elif delta < 0:
+                step = 2
+            else:
+                return "break"
+            cv.yview_scroll(step, "units")
+            return "break"
+
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            d.bind(seq, on_wheel)
+
+        d.update_idletasks()
+        sync_layout()
+        d.lift()
+        d.focus_force()
+
+    def open_menu(self):
+        cur = round(self.scale * 100)
+        size_items = [
+            {"label": "Bigger (+10%)", "right": "Ctrl +", "command": lambda: self.bump(10)},
+            {"label": "Smaller (-10%)", "right": "Ctrl -", "command": lambda: self.bump(-10)},
+            {"sep": True},
+        ]
+        for p in (80, 90, 100, 110, 125, 150, 175, 200):
+            size_items.append({
+                "label": f"{p}%",
+                "right": "✓" if p == cur else "",
+                "checked": p == cur,
+                "command": lambda p=p: self.set_scale(p / 100),
+            })
+        size_items += [
+            {"sep": True},
+            {"label": "Custom…", "command": self.scale_dialog},
+            {"label": "Reset to 100%", "right": "Ctrl 0", "command": lambda: self.set_scale(1.0)},
+        ]
+
+        op_cur = round(self.opacity * 100)
+        op_items = [
+            {"label": f"{p}%", "right": "✓" if p == op_cur else "", "checked": p == op_cur,
+             "command": lambda p=p: self.set_opacity(p / 100)}
+            for p in (100, 90, 75, 60)
+        ]
+
+        arch = [n for n in self.notes if n["archived"]]
+        arch_items = (
+            [{"label": n["title"] or "Untitled", "command": lambda n=n: self.restore(n)} for n in arch]
+            if arch else [{"label": "(none)", "disabled": True}]
+        )
+
+        insert_items = [
+            {"label": "Table", "right": "Ctrl T", "command": self.insert_table},
+            {"label": "Divider line", "right": "Ctrl L", "command": self.insert_divider_line},
+            {"label": "Image (clipboard / file)", "right": "Ctrl V", "command": self.insert_image_cmd},
+        ]
+
+        items = [
+            {"label": "Dock to right" if self.side == "left" else "Dock to left", "command": self.flip_side},
+            {"label": "Tab / note color…", "command": self.toggle_palette},
+            {"label": "Wrap text: on" if self.wrap else "Wrap text: off", "command": self.toggle_wrap},
+            {"sep": True},
+            {"label": f"Size ({cur}%)", "submenu": size_items},
+            {"label": f"Tab bar size ({round(self.tab_scale * 100)}%)", "submenu": self.tab_menu_items()},
+            {"label": "Opacity", "submenu": op_items},
+            {"label": "Archived notes", "submenu": arch_items},
+            {"sep": True},
+            {"label": "Insert", "submenu": insert_items},
+            {"sep": True},
+            {"label": "Shortcut / How to", "command": self.shortcuts_dialog},
+            {"sep": True},
+            {"label": "Quit", "command": self.quit},
+        ]
+        self.popup_items(items, anchor=getattr(self, "gear_btn", None), tag="settings",
+                         open_serial=getattr(self, "_last_click_serial", None))
+
+    def quit(self):
+        if self._quitting:
+            return
+        self._quitting = True
+        self._shortcuts_win = None
+        if self.active_menu is not None:
+            try:
+                self.active_menu.close()
+            except Exception:
+                pass
+        for attr in ("_taskbar_job", "_reshow_job", "_poll_job", "_step_job",
+                     "_delete_job", "save_job", "toast_job"):
+            self._cancel_job(attr)
+        self.save()
+        try:
+            if self.root.winfo_exists():
+                self.root.destroy()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------ drag & snap
+    def drag_start(self, e):
+        self._focus_from_hover = False
+        self._cancel_job("_step_job")
+        self.animating = False
+        self.dragging = True
+        self.monitors = list_monitors(self.sw, self.sh)
+        self.off = (e.x_root - self.x, e.y_root - self.y)
+
+    def monitor_at(self, x, y):
+        for m in self.monitors:
+            if m[0] <= x < m[0] + m[2] and m[1] <= y < m[1] + m[3]:
+                return m
+        return self.mon
+
+    def drag_move(self, e):
+        if not self.dragging or not hasattr(self, "off"):
+            return
+        self.mon = self.monitor_at(e.x_root, e.y_root)
+        mx, my, mw, mh = self.mon
+        self.x = max(mx, min(mx + mw - WIN_W, e.x_root - self.off[0]))
+        self.y = max(my, min(my + mh - H - self.s(40), e.y_root - self.off[1]))
+        self.apply_geometry()
+
+    def drag_end(self, e):
+        if not self.dragging:
+            return
+        self.dragging = False
+        side = "left" if e.x_root < self.mon[0] + self.mon[2] / 2 else "right"
+        if side != self.side:
+            self.side = side
+            self.layout()
+        self.slide_to(self.shown_x(), focus_on_open=False)
+        self.save()
+
+    def tab_press(self, e, n):
+        self.press_note, self.moved = n, False
+        self.start = (e.x_root, e.y_root)
+        self.x = self.target = self.shown_x()
+        self._set_plus_visible(True)
+        self.apply_geometry()
+        self.drag_start(e)
+
+    def tab_motion(self, e):
+        if not self.moved and abs(e.x_root - self.start[0]) + abs(e.y_root - self.start[1]) < self.s(6):
+            return
+        self.moved = True
+        self.drag_move(e)
+
+    def tab_release(self, e):
+        if self.moved:
+            self.drag_end(e)
+        else:
+            self.dragging = False
+            self.switch(self.press_note)
+
+    # ------------------------------------------------------------ slide animation
+    def slide_to(self, target, focus_on_open=False):
+        if not self._alive():
+            return
+        opening = (target == self.shown_x())
+        self.target = target
+        self._set_plus_visible(opening)
+        self._focus_on_open = False
+        if not opening:
+            self._release_focus()
+        if not self.animating:
+            self.animating = True
+            self.step()
+
+    def step(self):
+        self._step_job = None
+        if not self._alive() or self.dragging:
+            self.animating = False
+            self._focus_on_open = False
+            return
+        d = self.target - self.x
+        move = max(self.s(8), abs(d) // 3)
+        if abs(d) <= move:
+            self.x = self.target
+            self.animating = False
+        else:
+            self.x += move if d > 0 else -move
+            self._step_job = self.root.after(10, self.step)
+        try:
+            self.apply_geometry()
+        except tk.TclError:
+            self.animating = False
+            self._focus_on_open = False
+            return
+        self._focus_on_open = False
+
+    # ------------------------------------------------------------ hover polling
+    def poll(self):
+        self._poll_job = None
+        if not self._alive():
+            return
+        try:
+            mx, my = self.root.winfo_pointerxy()
+            shown = self.target == self.shown_x()
+            if shown:
+                hot = (
+                    (self.x <= mx < self.x + WIN_W and self.y <= my < self.y + H)
+                    or (time.monotonic() < self._zoom_grace_until)
+                )
+            else:
+                tx0 = self.x + (WIN_W - TABW if self.side == "left" else 0)
+                hot = (tx0 <= mx < tx0 + TABW and
+                       self.y + self.tab_y0() - self.s(10) <= my < self.y + self.tab_end + self.s(10))
+            if not self.dragging:
+                want_show = hot or self.pinned or (self.busy_count > 0)
+                goal = self.shown_x() if want_show else self.hidden_x()
+                if goal != self.target:
+                    self.slide_to(goal, focus_on_open=False)
+
+            now = time.time()
+            for n in list(self.notes):
+                rems = n.get("reminders")
+                if not isinstance(rems, list):
+                    n["reminders"] = []
+                    continue
+                valid_rems = [t for t in rems if is_finite_num(t) and t > 0]
+                if any(t <= now for t in valid_rems):
+                    n["reminders"] = [t for t in valid_rems if t > now]
+                    self.fire(n)
+                    break
+                elif len(valid_rems) != len(rems):
+                    n["reminders"] = valid_rems
+        except tk.TclError:
+            return
+        if self._alive():
+            self._poll_job = self.root.after(POLL_MS, self.poll)
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    set_app_user_model_id()
+    QuickNotes().run()
